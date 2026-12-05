@@ -10,7 +10,7 @@ import socket
 import struct
 import time
 
-from tactest import SOURCE, DaemonTestCase, radius, tacacs
+from tactest import SOURCE, DaemonTestCase, needs_loopback_net, radius, tacacs
 
 SECRET = "radsecret"
 POLICY = """
@@ -80,6 +80,7 @@ class ReplyQueueLimit(DaemonTestCase):
         self.flood(tacacs.Packet.acct_request("alice", ["service=shell", "task_id=%d" % i], session_id=0x4000 + i)
                    .encode(self.KEY) for i in range(REQUESTS))
 
+    @needs_loopback_net
     def test_radius_over_tcp_replies(self):
         self.flood((radius.Packet(radius.ACCESS_REQUEST, identifier=i % 256,
                                   attributes=[(radius.USER_NAME, b"alice")])

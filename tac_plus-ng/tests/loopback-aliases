@@ -1,0 +1,44 @@
+#!/bin/sh
+# Add the 127.0.0.0/8 addresses of the tests to lo0 (FreeBSD, OpenBSD; run as root).
+#
+# Linux makes all of 127.0.0.0/8 local. The BSDs have only 127.0.0.1 on lo0,
+# so a test that binds another loopback source fails there. The addresses
+# come from the tests themselves: 127.0.0.2-254, and each other 127.x.y.z
+# address that a test names (network addresses ending in .0 excepted).
+
+set -e
+
+TESTS=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# no address that ends in .0; grep exits 1 for no match, 2 for a file it cannot read
+named=$(grep -ohE '127\.[0-9]+\.[0-9]+\.[1-9][0-9]*' "$TESTS"/*.py "$TESTS"/tactest/*.py) || [ $? -eq 1 ] || exit 1
+
+addrs() {
+	i=2
+	while [ $i -le 254 ]; do
+		echo 127.0.0.$i
+		i=$((i + 1))
+	done
+	echo "$named"
+}
+
+# an assignment: set -e stops the script if the pipeline fails ("for a in $(...)" would not)
+aliases=$(addrs | sort -u | grep -vx '127\.0\.0\.1')
+
+case "$#:$1" in
+0:) ;;
+1:--list)	# tactest/daemon.py: LOOPBACK_NET checks that each of these addresses can be bound
+	echo "$aliases"
+	exit 0 ;;
+*)	echo "usage: loopback-aliases [--list]" >&2
+	exit 2 ;;
+esac
+
+have=$(ifconfig lo0)
+n=0
+for a in $aliases; do
+	case "$have" in *"inet $a "*) continue ;; esac	# keep the netmask of an address that lo0 has
+	ifconfig lo0 inet "$a/32" alias
+	n=$((n + 1))
+done
+echo "loopback-aliases: $n addresses on lo0"

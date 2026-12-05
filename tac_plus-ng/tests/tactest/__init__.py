@@ -52,6 +52,7 @@ import unittest
 from . import config, daemon, detect, dns, mavis_stub, radius, sample, tacacs, tls
 from .daemon import (
     LINUX,
+    LOOPBACK_NET,
     SUPPRESSIONS,
     Daemon,
     DaemonError,
@@ -59,19 +60,25 @@ from .daemon import (
     cpu_seconds,
     features,
     ipv6_available,
+    local_address,
     prefix,
     sanitizers,
 )
 from .mavis_stub import Stub
 from .tacacs import Closed, Connection, Packet, ProtocolError
 
-__all__ = ["GROUP_DB", "LINUX", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon", "DaemonError",
-           "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds", "detect",
-           "dns", "features", "ipv6_available", "mavis_stub", "prefix", "radius", "run_with_group_db",
-           "sample", "sanitizers", "tacacs", "tls"]
+__all__ = ["GROUP_DB", "LINUX", "LOOPBACK_NET", "SOURCE", "SUPPRESSIONS", "Closed", "Connection", "Daemon",
+           "DaemonError", "DaemonTestCase", "Packet", "ProtocolError", "Stub", "binary", "config", "cpu_seconds",
+           "detect", "dns", "features", "ipv6_available", "local_address", "mavis_stub", "needs_loopback_net",
+           "prefix", "radius", "run_with_group_db", "sample", "sanitizers", "tacacs", "tls"]
 
 # top of the source tree: the samples, the RADIUS dictionary
 SOURCE = daemon.TOP
+
+# for a test that binds a 127.0.0.0/8 address other than 127.0.0.1
+needs_loopback_net = unittest.skipUnless(
+    LOOPBACK_NET, "not all 127.0.0.0/8 addresses of the tests are local: on FreeBSD and OpenBSD,"
+    " run tests/loopback-aliases as root")
 
 # set in the namespace of run_with_group_db()
 GROUP_DB = "TACTEST_GROUP_DB"

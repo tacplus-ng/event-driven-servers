@@ -101,8 +101,11 @@ class CA:
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def _newkey(self, path):
-        _openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", path)
+    def _newkey(self, path, rsa_bits=None):
+        if rsa_bits:
+            _openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:%d" % rsa_bits, "-out", path)
+        else:
+            _openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", path)
 
     def _ext(self, name, text):
         with open(self.path(name), "w") as f:
@@ -117,7 +120,7 @@ class CA:
                                     "subjectKeyIdentifier = hash\n")
 
     def issue(self, name, subject, server=False, san=None, days=2, expired=False, aki="keyid", issuer=None, ca=False,
-              md="sha256"):
+              rsa_bits=None):
         """(certificate, key) for subject, e.g. "/CN=nas1"; san e.g. "DNS:nas1, IP:127.0.0.5".
 
         expired: valid for one day in 2020. "openssl x509 -req" takes no
@@ -131,10 +134,10 @@ class CA:
 
         issuer: (certificate, key) of an intermediate CA to sign with
         instead of the root. ca: make an intermediate CA certificate.
-        md: the digest of the signature, e.g. "sha1".
+        rsa_bits: an RSA key of this size instead of EC P-256, e.g. 1024.
         """
         key, csr, crt = self.path(name + ".key"), self.path(name + ".csr"), self.path(name + ".crt")
-        self._newkey(key)
+        self._newkey(key, rsa_bits)
         _openssl("req", "-batch", "-new", "-key", key, "-subj", subject, "-config", self._config(), "-out", csr)
         if ca:
             ext = "basicConstraints = critical, CA:true\nkeyUsage = critical, keyCertSign, cRLSign\n"
@@ -154,14 +157,14 @@ class CA:
             with open(os.path.join(db, "serial"), "w") as f:
                 f.write("01\n")
             cnf = self._ext(name + ".ca.cnf", "[ca]\ndefault_ca = c\n[c]\ndatabase = %s/index.txt\nserial = %s/serial\n"
-                                              "new_certs_dir = %s\ndefault_md = %s\npolicy = p\n"
-                                              "unique_subject = no\n[p]\ncommonName = optional\n" % (db, db, db, md))
+                                              "new_certs_dir = %s\ndefault_md = sha256\npolicy = p\n"
+                                              "unique_subject = no\n[p]\ncommonName = optional\n" % (db, db, db))
             _openssl("ca", "-batch", "-notext", "-config", cnf, "-cert", ca_cert, "-keyfile", ca_key,
                      "-in", csr, "-extfile", ext, "-startdate", "20200101000000Z", "-enddate", "20200102000000Z",
                      "-out", crt)
         else:
             _openssl("x509", "-req", "-in", csr, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
-                     "-days", str(days), "-" + md, "-extfile", ext, "-out", crt)
+                     "-days", str(days), "-sha256", "-extfile", ext, "-out", crt)
         return crt, key
 
     def context(self, cert=None, minimum=ssl.TLSVersion.TLSv1_3, maximum=None):

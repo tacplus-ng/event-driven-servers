@@ -9,6 +9,10 @@ The tests are written for Linux. Elsewhere they run, but the checks
 that look at processes through /proc (dead workers, sockets a worker
 keeps open, MAVIS children left behind) are skipped, and so are the
 self-tests of those checks; run-tests uses gmake if there is one.
+On FreeBSD and OpenBSD, lo0 has only 127.0.0.1; as root,
+"sh tac_plus-ng/tests/loopback-aliases" adds the other loopback
+addresses that the tests bind. If one of them is missing, those tests
+are skipped.
 
 Quick start on a fresh Ubuntu:
 

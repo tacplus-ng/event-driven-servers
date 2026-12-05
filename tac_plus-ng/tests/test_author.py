@@ -30,7 +30,7 @@
 
 import unittest
 
-from tactest import DaemonTestCase, config
+from tactest import DaemonTestCase, config, needs_loopback_net
 from tactest.daemon import parse_only
 
 POLICY = """
@@ -92,6 +92,7 @@ class Authorization(DaemonTestCase):
         r = self.connect().author("alice", ["service=shell", "cmd=show", "cmd-arg=version", "<cr>"])
         self.assertEqual(r.status_name, "FAIL", r)
 
+    @needs_loopback_net
     def test_issue225_malformed_argument_ignored_with_bug_compatibility_256(self):
         """#225: Edgecore sends a bare "<cr>"; bit 256 drops it and (eb88f27) keeps the other pairs.
 
@@ -179,6 +180,7 @@ class QuotedAttributeDefault(DaemonTestCase):
         self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=15"]), r)
 
 
+@needs_loopback_net
 class QuotedBoolean(DaemonTestCase):
     """parse_bool() takes a quoted keyword, as "yes" in place of yes."""
 

@@ -65,6 +65,7 @@ void conn_set_tls_cert(struct conn *, char *cert);
 void conn_set_tls_key(struct conn *, char *key);
 void conn_set_tls_peer_sni(struct conn *, char *sni);
 void conn_set_tls_alpn(struct conn *, char *alpn);
+int conn_is_radius11(struct conn *);
 void conn_set_tls_peer_cn(struct conn *, char *cn);
 void conn_set_tls_peer_san(struct conn *, char *san);
 void conn_set_tls_peer_ca(struct conn *, char *cafile);

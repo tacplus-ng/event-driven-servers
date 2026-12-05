@@ -47,8 +47,8 @@ import time
 import unittest
 from unittest import mock
 
-from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, detect, features, prefix,
-                     run_with_group_db)
+from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, config, detect, features, needs_loopback_net,
+                     prefix, run_with_group_db)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers
 
 BACKEND = """
@@ -133,7 +133,7 @@ class BackendFailed(DaemonTestCase):
         self.assertEqual(self.login('\tmessage BACKEND_FAILED = "Directory down."\n'), ("ERROR", "Directory down."))
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class BackendFailedNotAscii(DaemonTestCase):
     """An ERROR from the backend is an ERROR for the client also for a password change, PAP and enable."""
 
@@ -260,7 +260,7 @@ CISCO_VENDOR = 9
 VENDOR_SPECIFIC = 26
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class DaclAnsweredAtOnce(DaemonTestCase):
     """A DACL from a MAVIS module that answers at once, without a back-end round trip (tacinfo_cache).
 
@@ -313,7 +313,8 @@ def open_files_under(daemon, directory):
     return out
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses, open files are found through /proc")
+@needs_loopback_net
+@unittest.skipUnless(LINUX, "open files are found through /proc")
 class DaclCacheExpired(DaemonTestCase):
     """tacinfo_cache closes a cache file that is older than "dacl cache timeout".
 
@@ -464,7 +465,6 @@ GROUP_POLICY = BACKEND + "".join("\tgroup %s { }\n" % g for g in GROUPS) + """
 """ % GROUPS[-1]
 
 
-@unittest.skipUnless("pcre2" in features(), "the script uses a PCRE")
 class ManyGroups(DaemonTestCase):
     CONFIG = Stub.module(childs=(1, 1), script=APPEND_GROUP) + GROUP_POLICY
 
@@ -608,6 +608,7 @@ ENABLEPW_6 = r"JGRZhS_TGAab^`ZXC]XKadGG]ihdiNAAB"
 
 
 @unittest.skipUnless("openssl" in features(), "type 6 needs a build with OpenSSL")
+@needs_loopback_net
 class Type6HostProfile(DaemonTestCase):
     """The type6-key of a MAVIS host profile decrypts the type 6 values of that profile, also the earlier ones."""
 
@@ -660,7 +661,7 @@ class Type6UserProfile(DaemonTestCase):
 DAY = 86400
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class PasswordExpiry(DaemonTestCase):
     """The PASSWORD_EXPIRY of the backend selects the PASSWORD_EXPIRED or PASSWORD_EXPIRES message."""
 
@@ -796,7 +797,6 @@ class ListValues(DaemonTestCase):
                 self.assertEqual(self.login(memberof=memberof), ("PASS", motd))
 
 
-@unittest.skipUnless("pcre2" in features(), "the groups filter is a PCRE")
 class ListValuesGroupsFilter(DaemonTestCase):
     """The groups module reads and writes the list attributes with the same escapes as the daemon."""
 
@@ -843,7 +843,6 @@ class ListValuesGroupsFilter(DaemonTestCase):
                 self.wait_log("authentication", "\t%s\ttty0\t127.0.0.1\tshell login denied by ACL" % user)
 
 
-@unittest.skipUnless("pcre2" in features(), "the script uses a PCRE")
 class ScriptOnMalformedList(DaemonTestCase):
     """A "script out" of a module does not run on a malformed list: the answer fails, and the daemon refuses it too."""
 
@@ -882,7 +881,6 @@ FAIL_CLOSED_POLICY = BACKEND + r"""
 """
 
 
-@unittest.skipUnless("pcre2" in features(), "the rules use a PCRE")
 class MalformedListValues(DaemonTestCase):
     """A reply with a malformed list is a FAIL in each place that reads the reply."""
 
@@ -903,7 +901,7 @@ class MalformedListValues(DaemonTestCase):
                 self.set_user("bob", **attributes)
                 self.assertEqual(self.connect().ascii_login("bob", "pw").status_name, "FAIL")
 
-    @unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+    @needs_loopback_net
     def test_authorization_of_a_user_authenticated_on_the_device(self):
         """"permit if-authenticated" applies to a user the backend does not know, not to one with a malformed reply."""
         self.set_user("bob", member='"ops"')
@@ -1349,6 +1347,7 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual([e["result"] for e in stub.requests(type="AUTH")], ["ACK", "NAK", "NOTFOUND"])
         self.assertEqual(self.leaked_answers(d, worker), [])
 
+    @needs_loopback_net
     def test_host_lookups_free_the_answer(self):
         d = self.start("""
 	device mavis6 {
@@ -1368,6 +1367,7 @@ class MavisAnswerFreed(DaemonTestCase):
         self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK", "ACK", "ACK"])
         self.assertEqual(self.leaked_answers(d, worker), [])
 
+    @needs_loopback_net
     def test_dacl_downloads_free_the_answer(self):
         d = self.start("""
 	include = "%s"

@@ -26,7 +26,7 @@ import subprocess
 import threading
 import unittest
 
-from tactest import SOURCE, DaemonTestCase, features, prefix, radius, tls
+from tactest import SOURCE, DaemonTestCase, features, needs_loopback_net, prefix, radius, tls
 from tactest.daemon import sanitizer_env
 
 RADMAVIS_MT = os.path.join(prefix(), "sbin", "radmavis-mt")
@@ -229,6 +229,8 @@ class Responder:
         self.sock.close()
 
 
+# radcli binds NAS ("bindaddr")
+@needs_loopback_net
 class RadmavisTestCase(DaemonTestCase):
     """Daemon A per test, with BACKEND in its MAVIS module."""
 

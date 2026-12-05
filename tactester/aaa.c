@@ -602,7 +602,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
     size_t remotetty_len = strlen(remotetty);
     size_t remoteaddr_len = strlen(remoteaddr);
     size_t pass_len = pass ? strlen(pass) : 0;
-    int radius11 = aaa->conn->alpn && !memcmp(aaa->conn->alpn, "\012radius/1.1", 11);
+    int radius11 = conn_is_radius11(aaa->conn);
 
     if (user_len > 253 || remotetty_len > 253 || remoteaddr_len > 253 || pass_len > 253)
 	return -1;
@@ -770,7 +770,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
     size_t user_len = strlen(user);
     size_t remotetty_len = strlen(remotetty);
     size_t remoteaddr_len = strlen(remoteaddr);
-    int radius11 = aaa->conn->alpn && !memcmp(aaa->conn->alpn, "\012radius/1.1", 11);
+    int radius11 = conn_is_radius11(aaa->conn);
 
     if (user_len > 253 || remotetty_len > 253 || remoteaddr_len > 253)
 	return -1;

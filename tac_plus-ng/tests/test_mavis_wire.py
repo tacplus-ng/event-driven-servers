@@ -13,7 +13,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import LINUX, DaemonTestCase, prefix
+from tactest import LINUX, DaemonTestCase, needs_loopback_net, prefix
 from tactest.daemon import sanitizer_env, sanitizers
 from test_mavis import BACKEND, PERMIT
 
@@ -152,7 +152,7 @@ else:
             lines.append(line.rstrip(b"\n"))
 """
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class MalformedAnswer(DaemonTestCase):
     """An answer that the wire format cannot carry is the request, refused: no part of it is used.
 
@@ -592,7 +592,7 @@ class Blowfish:
         return ctypes.string_at(buf, len(data)).split(b"\0")[0]
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class MalformedRemoteAnswer(DaemonTestCase):
     """The remote module refuses a reply datagram that is not whole attribute lines, as external and external-mt do."""
 

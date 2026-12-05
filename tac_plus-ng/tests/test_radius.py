@@ -37,7 +37,7 @@ import tempfile
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, DaemonTestCase, Stub, config, features, radius, tacacs
+from tactest import LINUX, SOURCE, DaemonTestCase, Stub, config, features, needs_loopback_net, radius, tacacs
 from tactest.daemon import binary, parse_only, sanitizer_env
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
@@ -71,6 +71,7 @@ POLICY = """
 """ % (DICTIONARY, SECRET)
 
 
+@needs_loopback_net
 class Pap(DaemonTestCase):
     CONFIG = POLICY
     UDP = True
@@ -138,6 +139,7 @@ class Pap(DaemonTestCase):
                     c.recv_raw()
 
 
+@needs_loopback_net
 class ReplyAttributes(DaemonTestCase):
     """A Reply-Message is appended after the profile attributes, not written over them.
 
@@ -233,6 +235,7 @@ ACCT_START = [(radius.USER_NAME, b"alice"), (radius.ACCT_STATUS_TYPE, struct.pac
 
 
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+@needs_loopback_net
 class MessageAuthenticator(DaemonTestCase):
     """Message-Authenticator (RFC 3579 3.2): checked in requests, always set in replies."""
 
@@ -293,6 +296,7 @@ class MessageAuthenticator(DaemonTestCase):
 
 
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
+@needs_loopback_net
 class MessageAuthenticatorRequired(DaemonTestCase):
     """#281 (3): an Access-Request without Message-Authenticator is dropped, unless bug compatibility 32.
 
@@ -427,6 +431,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertFalse(c.closed(timeout=2.0), "a dropped datagram evicted the TACACS+ connection")
         return c
 
+    @needs_loopback_net
     def test_same_source_port_is_answered_after_a_bad_datagram(self):
         c = self.radius(SECRET, source=NAS, timeout=1.0)
         self.bad(c)
@@ -438,6 +443,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
 
     @unittest.skipUnless(LINUX, "sockets through /proc")
+    @needs_loopback_net
     def test_bad_datagrams_leave_no_socket_open(self):
         before = self.reply_sockets(self.daemon)
         for _ in range(10):
@@ -445,6 +451,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertReplySocketsClosed(before, self.daemon)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
     def test_datagrams_without_a_dictionary_leave_no_socket_open(self):
         d = self.start_daemon("", udp=True)
         with d.connect() as c:
@@ -461,15 +468,18 @@ class DroppedDatagram(DaemonTestCase):
         self.assertFdsBack(before, d)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
     def test_bad_datagram_keeps_the_least_recently_used_connection(self):
         c = self.assertLruConnectionKept(POLICY, radius.Packet(radius.ACCESS_REQUEST).encode(length=200))
         self.assertTrue(c.pap("alice", "alicepw").ok)
 
     @unittest.skipUnless(LINUX, "file descriptors through /proc")
+    @needs_loopback_net
     def test_datagram_without_a_dictionary_keeps_the_least_recently_used_connection(self):
         self.assertLruConnectionKept("", radius.Packet(radius.ACCESS_REQUEST).encode())
 
     @unittest.skipUnless(LINUX, "sockets through /proc")
+    @needs_loopback_net
     def test_bad_datagrams_do_not_use_up_the_user_limit(self):
         """spawnd counts each passed datagram as a user until the worker reports it done."""
         d = self.start_daemon(POLICY, udp=True, spawnd="\tspawn { users max = 4 }\n")
@@ -482,6 +492,7 @@ class DroppedDatagram(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
 
 
+@needs_loopback_net
 class ConditionTypes(DaemonTestCase):
     """A condition on a "time" or "enum" attribute compares numbers, as for "integer"."""
 
@@ -730,6 +741,7 @@ class RegexOnNumericAttribute(unittest.TestCase):
                       self.error_of('radius[NAS-Port] !~ "1"'))
 
 
+@needs_loopback_net
 class RegexOnOtherAttributes(DaemonTestCase):
     """A regex on a string or address attribute matches its text."""
 
@@ -774,6 +786,7 @@ class RegexOnOtherAttributes(DaemonTestCase):
         self.assertEqual(self.messages((self.NAS_IP_ADDRESS, bytes([10, 0, 0, 2]))), [b"pcre", b"posix"])
 
 
+@needs_loopback_net
 class EqualOnOtherAttributes(DaemonTestCase):
     """"==" and "!=" on a string or address attribute compare its text."""
 
@@ -823,6 +836,7 @@ class EqualOnOtherAttributes(DaemonTestCase):
         self.assertEqual(self.messages()[2:], [b"address is not 10.0.0.1"])
 
 
+@needs_loopback_net
 class EqualOnIpv6Address(DaemonTestCase):
     """A missing IPv6 attribute compared as "::"."""
 
@@ -870,6 +884,7 @@ class EqualOnIpv6Address(DaemonTestCase):
         self.assertEqual(self.messages(), [b"address is not 2001:db8::1"])
 
 
+@needs_loopback_net
 class StringWithNul(DaemonTestCase):
     """A string attribute "abc\\0suffix" compared equal to "abc": strcmp() and regexec() stop at the NUL."""
 
@@ -939,6 +954,7 @@ class ConditionOnOctetsOrVsa(unittest.TestCase):
                       condition_error(self, "radius[Vendor-Specific] == abc"))
 
 
+@needs_loopback_net
 class RealmOnUdpListener(DaemonTestCase):
     """#232: "realm =" on a UDP listener was ignored, every RADIUS request went to the default realm.
 
@@ -1064,30 +1080,36 @@ class AaaProtocolAllowed(ProtocolProbes, DaemonTestCase):
 	realm radius-tcp-only { aaa.protocol.allowed = radius.tcp }
 """
 
+    @needs_loopback_net
     def test_tacacs_only(self):
         self.assertTrue(self.tacacs_answers("tacacs-only"))
         self.assert_radius_refused(self.radius_udp, "tacacs-only-udp")
         self.assert_radius_refused(self.radius_tcp, "tacacs-only")
 
+    @needs_loopback_net
     def test_radius_udp_only(self):
         self.assertEqual(self.radius_udp("radius-udp-only-udp"), "Access-Accept")
         self.assertTrue(self.tacacs_refused("radius-udp-only"))
         self.assert_radius_refused(self.radius_tcp, "radius-udp-only")
 
+    @needs_loopback_net
     def test_radius_tcp_only(self):
         self.assertEqual(self.radius_tcp("radius-tcp-only"), "Access-Accept")
         self.assertTrue(self.tacacs_refused("radius-tcp-only"))
         self.assert_radius_refused(self.radius_udp, "radius-tcp-only-udp")
 
+    @needs_loopback_net
     def test_inherited_from_the_parent_realm(self):
         self.assertTrue(self.tacacs_answers("inherited"))
         self.assert_radius_refused(self.radius_udp, "inherited-udp")
 
+    @needs_loopback_net
     def test_realm_without_the_keyword_answers_all(self):
         self.assertTrue(self.tacacs_answers())
         self.assertEqual(self.radius_udp(), "Access-Accept")
         self.assertEqual(self.radius_tcp(), "Access-Accept")
 
+    @needs_loopback_net
     def test_child_realm_replaces_the_list_of_its_parent(self):
         self.assertEqual(self.radius_udp("override-udp"), "Access-Accept")
         self.assertTrue(self.tacacs_refused("override"))
@@ -1099,10 +1121,12 @@ class AaaProtocolAllowed(ProtocolProbes, DaemonTestCase):
         self.assertTrue(self.tacacs_refused("radius-udp-only"))
         self.assert_reject_logged("radius-udp-only", "tacacs.tcp")
 
+    @needs_loopback_net
     def test_refused_radius_tcp_is_in_the_connection_log(self):
         self.assert_radius_refused(self.radius_tcp, "tacacs-only")
         self.assert_reject_logged("tacacs-only", "radius.tcp")
 
+    @needs_loopback_net
     def test_refused_radius_udp_is_in_the_connection_log(self):
         self.assert_radius_refused(self.radius_udp, "inherited-udp")
         self.assert_reject_logged("inherited", "radius.udp")
@@ -1195,22 +1219,27 @@ class ListenerAaaProtocol(ProtocolProbes, DaemonTestCase):
 	connection log = connection
 """
 
+    @needs_loopback_net
     def test_tacacs_tcp(self):
         self.assertTrue(self.tacacs_answers("tacacs-tcp"))
         self.assert_radius_refused(self.radius_tcp, "tacacs-tcp")
 
+    @needs_loopback_net
     def test_radius_tcp(self):
         self.assertEqual(self.radius_tcp("radius-tcp"), "Access-Accept")
         self.assertTrue(self.tacacs_refused("radius-tcp"))
 
+    @needs_loopback_net
     def test_radius_udp(self):
         self.assertEqual(self.radius_udp("radius-udp"), "Access-Accept")
 
+    @needs_loopback_net
     def test_other_protocol_on_the_transport(self):
         self.assertTrue(self.tacacs_refused("radius-udp-on-tcp"))
         self.assert_radius_refused(self.radius_tcp, "radius-udp-on-tcp")
         self.assert_radius_refused(self.radius_udp, "radius-tcp-on-udp")
 
+    @needs_loopback_net
     def test_listener_without_the_keyword_answers_all(self):
         self.assertTrue(self.tacacs_answers())
         self.assertEqual(self.radius_udp(), "Access-Accept")
@@ -1220,6 +1249,7 @@ class ListenerAaaProtocol(ProtocolProbes, DaemonTestCase):
         self.assertTrue(self.tacacs_refused("radius-tcp"))
         self.wait_log("connection", "CONN-REJECT\ttacacs.tcp is not the aaa.protocol of the listener\n")
 
+    @needs_loopback_net
     def test_refused_radius_is_in_the_connection_log(self):
         """RADIUS on a tacacs.tcp listener: the RADIUS auto-detection skipped it, so it was
         refused as a TACACS+ packet with a wrong major version, a CONN-STOP without a hint."""
@@ -1264,6 +1294,7 @@ id = tac_plus-ng {
             self.assertIn("RADIUS value 'bogus' not found (attribute: Service-Type)", out)
 
 
+@needs_loopback_net
 class UnknownHost(DaemonTestCase):
     """#247: a request from an address without a device crashed the worker (builds without OpenSSL)."""
 
@@ -1331,10 +1362,12 @@ class DaclName:
         self.download("#ACSACL#demoacl", "demoacl")
 
 
+@needs_loopback_net
 class DaclNameStatic(DaclName, DaemonTestCase):
     CONFIG = POLICY + DACLS
 
 
+@needs_loopback_net
 class DaclNameBackendNotFound(DaclName, DaemonTestCase):
     """The MAVIS backend doesn't know the dACL (NOTFOUND): the static one is used."""
 
@@ -1348,6 +1381,7 @@ class DaclNameBackendNotFound(DaclName, DaemonTestCase):
                          [("DACL", name, "NOTFOUND")])
 
 
+@needs_loopback_net
 class DaclNameNoMavisModule(DaclName, DaemonTestCase):
     """No MAVIS module, but "user backend = mavis": the static dACL is used."""
 

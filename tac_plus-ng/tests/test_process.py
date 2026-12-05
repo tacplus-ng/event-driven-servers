@@ -37,7 +37,7 @@ import threading
 import time
 import unittest
 
-from tactest import LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect
+from tactest import LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect, needs_loopback_net
 from tactest.daemon import DaemonError, alive, free_port, proc_stat
 from tactest.tacacs import HEADER_LEN
 
@@ -71,6 +71,7 @@ class MayClose(DaemonTestCase):
         self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         self.assertTrue(c.closed(timeout=3), "the daemon kept the connection open")
 
+    @needs_loopback_net
     def test_issue251_single_connect_flag_keeps_the_connection(self):
         """A client that asks for single-connection, on a device that allows it, keeps the connection."""
         c = self.connect(source="127.0.0.3", single_connect=True)
@@ -111,6 +112,7 @@ class KeepOpen(DaemonTestCase):
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
 
 
+@needs_loopback_net
 class ConnectionTimeouts(DaemonTestCase):
     """connection timeout, fragment timeout and stateless timeout close the right connections.
 

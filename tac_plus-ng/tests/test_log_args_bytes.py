@@ -10,7 +10,7 @@ a control.
 import os
 import unittest
 
-from tactest import SOURCE, DaemonTestCase
+from tactest import SOURCE, DaemonTestCase, needs_loopback_net
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -71,17 +71,20 @@ class ArgsLogBytes(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Accept", r)
         return self.log_line("radargs", offset)
 
+    @needs_loopback_net
     def test_radius_string_value_with_nul_is_escaped(self):
         line = self.radius_line(b"\0\0\0\x07ops")
         self.assert_printable(line)
         self.assertRegex(line, rb" ARGS User-Name=alice Calling-Station-Id=\\000\\000\\000\\007ops "
                                rb"NAS-Identifier=after Message-Authenticator=[0-9a-f ]+ END$")
 
+    @needs_loopback_net
     def test_radius_backslash_in_value_is_doubled(self):
         line = self.radius_line(b"a\\b")
         self.assert_printable(line)
         self.assertIn(rb" Calling-Station-Id=a\\b NAS-Identifier=after ", line)
 
+    @needs_loopback_net
     def test_radius_utf8_value_is_kept(self):
         """Control: printable UTF-8 has no escapes, as in the TACACS+ arguments."""
         line = self.radius_line("zürich".encode())

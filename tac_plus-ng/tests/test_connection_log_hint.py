@@ -48,7 +48,7 @@ import re
 import time
 import unittest
 
-from tactest import LINUX, DaemonTestCase, tacacs
+from tactest import DaemonTestCase, needs_loopback_net, tacacs
 from test_tls import DEVICES, TLS_REALM, TlsTestCase, policy
 
 CONNECTION_LOG = """
@@ -116,7 +116,7 @@ class HintMixin:
         return stops[0]
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class ConnectionLogHint(HintMixin, DaemonTestCase):
     CONFIG = POLICY
 

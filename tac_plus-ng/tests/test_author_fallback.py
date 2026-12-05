@@ -7,7 +7,7 @@ the profile cache of the connection cannot hide a change.
 
 import unittest
 
-from tactest import LINUX, DaemonTestCase, Stub, tacacs
+from tactest import DaemonTestCase, Stub, needs_loopback_net
 
 AUTHEN_METH_LOCAL = 5
 
@@ -27,7 +27,7 @@ VERDICT = r"""
 		}"""
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class DeviceProfileKnownUser(DaemonTestCase):
     """A known user doesn't get the profile of the device script."""
 
@@ -81,7 +81,7 @@ class BackendVerdict(DaemonTestCase):
         self.assertEqual(r.status_name, "PASS_ADD", r)
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class UnknownUserOnTrustingDevice(DaemonTestCase):
     """permit if-authenticated = yes: the result for an unknown user depends on a shell request."""
 
@@ -117,7 +117,7 @@ class UnknownUserOnTrustingDevice(DaemonTestCase):
         self.assertEqual(r.status_name, "FAIL", r)
 
 
-@unittest.skipUnless(LINUX, "127.0.0.0/8 local addresses")
+@needs_loopback_net
 class BackendNakOnTrustingDevice(DaemonTestCase):
     """A NAK to INFO (for example "User name not unique") is not an unknown user."""
 

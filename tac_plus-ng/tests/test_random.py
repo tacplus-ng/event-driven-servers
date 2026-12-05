@@ -39,7 +39,7 @@ import os
 import struct
 import unittest
 
-from tactest import DaemonTestCase, features, radius
+from tactest import DaemonTestCase, features, needs_loopback_net, radius
 from tactest.crypto import challenge_response, mschapv2_challenge_hash, nt_hash
 from test_radius import DICTIONARY, NAS, SECRET
 
@@ -97,6 +97,7 @@ def mschapv2_request(user, password):
 
 
 @unittest.skipUnless("openssl" in features(), "MS-CHAP and MPPE keys need a build with OpenSSL")
+@needs_loopback_net
 class MppeKeySalt(DaemonTestCase):
     CONFIG = None
 
