@@ -85,7 +85,7 @@ static void parse_tls_psk_key(struct sym *sym, int skip)
 	    if (!skip) {
 		if (base64dec(sym->buf, len, buf, &buflen))
 		    parse_error(sym, "base64 psk is malformed");
-		conn_set_tls_psk(conn, sym->buf, buflen);
+		conn_set_tls_psk(conn, buf, buflen);
 	    }
 	    sym_get(sym);
 	    return;
@@ -113,7 +113,8 @@ static void parse_tls_psk_key(struct sym *sym, int skip)
 	buf[i] = hexbyte(k);
     }
     sym_get(sym);
-    conn_set_tls_psk(conn, buf, l);
+    if (!skip)
+	conn_set_tls_psk(conn, buf, l);
 }
 
 static void parse_server(struct sym *sym, int skip)
@@ -237,6 +238,13 @@ static void parse_server(struct sym *sym, int skip)
 		parse(sym, S_equal);
 		if (!skip)
 		    conn_set_tls_cipher_suites(conn, sym->buf);
+		sym_get(sym);
+		continue;
+	    case S_ciphers:
+		sym_get(sym);
+		parse(sym, S_equal);
+		if (!skip)
+		    conn_set_tls_ciphers(conn, sym->buf);
 		sym_get(sym);
 		continue;
 	    case S_psk:
@@ -489,7 +497,10 @@ int main(int argc, char *argv[])
     if (common_data.parse_only)
 	exit(0);
 
-    conn_connect(conn);
+    if (conn_connect(conn)) {
+	fprintf(stderr, "Connection setup failed\n");
+	exit(-1);
+    }
     struct aaa *aaa = aaa_new(conn);
     aaa_set_tac_authen_pap(aaa, tac_authen_pap);
     aaa_set_tac_authen_svc(aaa, tac_authen_svc);
@@ -500,7 +511,10 @@ int main(int argc, char *argv[])
     argc -= optind;
 
     while (*argv) {
-	aaa_set(aaa, (u_char *) * argv, strlen(*argv));
+	if (aaa_set(aaa, (u_char *) * argv, strlen(*argv))) {
+	    fprintf(stderr, "more than %d attributes\n", AAA_ATTR_MAX);	// no attribute: its value can be a secret
+	    exit(-1);
+	}
 	argv++;
     }
 

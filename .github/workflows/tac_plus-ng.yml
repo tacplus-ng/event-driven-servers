@@ -37,6 +37,7 @@ on:
     paths:
       - "tac_plus-ng/**"
       - "tac_plus/**"
+      - "tactester/**"
       - "mavis/**"
       - "misc/**"
       - configure
@@ -48,6 +49,7 @@ on:
     paths:
       - "tac_plus-ng/**"
       - "tac_plus/**"
+      - "tactester/**"
       - "mavis/**"
       - "misc/**"
       - configure
@@ -96,6 +98,7 @@ jobs:
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
+      - run: test -x build/*/tests-prefix/sbin/tactester
       - run: openssl s_client -help 2>&1 | grep -- -dtls1_2
       - if: failure()
         uses: actions/upload-artifact@v4
@@ -133,6 +136,7 @@ jobs:
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /ARES
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
+      - run: test -x build/*/tests-prefix/sbin/tactester
       - run: openssl s_client -help 2>&1 | grep -- -dtls1_2
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true
@@ -180,6 +184,7 @@ jobs:
       - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests
       # the TLS tests skip in a build without OpenSSL, the DTLS tests also if s_client has no DTLS
       - run: build/*/tests-prefix/sbin/tac_plus-ng -v 2>&1 | grep /OpenSSL
+      - run: test -x build/*/tests-prefix/sbin/tactester
       - run: openssl s_client -help 2>&1 | grep -- -dtls1_2
       - if: failure()
         run: mkdir -p build/tests-work && sudo journalctl --no-pager -t tac_plus-ng > build/tests-work/journal.txt || true

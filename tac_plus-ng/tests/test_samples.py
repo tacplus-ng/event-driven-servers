@@ -36,9 +36,6 @@ DEMO_DATABASE = '"%s" "perl" "-I%s" "%s"' % (PERL, MAVIS_LIB, os.path.join(SOURC
 # RADIUS attributes (RFC 2865, 2866) and the Cisco vendor
 SERVICE_TYPE = 6
 VENDOR_SPECIFIC = 26
-ACCOUNTING_REQUEST = 4
-ACCT_STATUS_TYPE = 40
-ACCT_SESSION_ID = 44
 CISCO = 9
 ADMINISTRATIVE_USER = (SERVICE_TYPE, struct.pack("!I", 6))
 
@@ -78,12 +75,9 @@ def dacl_download(client, name):
 
 
 def accounting_start(client, user, session_id):
-    """Accounting-Request (RFC 2866): the Request Authenticator is MD5 over the packet with zeros, and the secret."""
-    req = radius.Packet(ACCOUNTING_REQUEST, authenticator=bytes(16),
-                        attributes=[(radius.USER_NAME, user), (ACCT_STATUS_TYPE, struct.pack("!I", 1)),
-                                    (ACCT_SESSION_ID, session_id)])
-    req.authenticator = hashlib.md5(req.encode() + client.secret).digest()
-    return client.exchange(req)
+    """Accounting-Request with Acct-Status-Type Start."""
+    return client.accounting_request([(radius.USER_NAME, user), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1)),
+                                      (radius.ACCT_SESSION_ID, session_id)])
 
 
 class MainSample(DaemonTestCase):
@@ -599,9 +593,9 @@ class TlsSample(TlsSampleCase):
         self.assertEqual((r.status_name, r.prompts), ("PASS", ["Welcome\nPassword: "]))
 
     def test_psk(self):
-        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "psk-demo", "0123456789ab", timeout=10.0)
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "psk-demo", "0123456789abcdef0123456789abcdef", timeout=10.0)
         self.assertEqual(self.connect(sock=sock, timeout=10.0).pap("demo", "demo").status_name, "PASS")
-        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "psk-demo", "0123456789ac", timeout=10.0)
+        sock = tls.PskSocket((self.daemon.address, self.daemon.ports["psk"]), "psk-demo", "0123456789abcdef0123456789abcdee", timeout=10.0)
         with self.assertRaises(Closed):
             self.connect(sock=sock, timeout=10.0).pap("demo", "demo")
 

@@ -205,8 +205,10 @@ struct tac_host {
 	BISTATE(complete);
 	BISTATE(visited);
 	BISTATE(skip_parent_script);
+	TRISTATE(haproxy_autodetect);
 #ifdef WITH_SSL
 	TRISTATE(tls_peer_cert_san_validation);
+	TRISTATE(tls_peer_cert_cn_validation);
 #endif
     } __attribute__((__packed__));
     tac_host *parent;
@@ -246,6 +248,7 @@ struct tac_host {
     size_t tls_client_cert_type_len;
     size_t tls_server_cert_type_len;
     char *type6key;
+    char *tacngkey;
 #endif
 };
 
@@ -448,7 +451,6 @@ struct realm {
 	TRISTATE(script_profile_parent_first);
 	TRISTATE(script_host_parent_first);
 	TRISTATE(script_realm_parent_first);
-	TRISTATE(haproxy_autodetect);
 
 	TRISTATE(allowed_protocol_radius_udp);
 	TRISTATE(allowed_protocol_radius_tcp);
@@ -464,6 +466,7 @@ struct realm {
 	TRISTATE(tls_accept_expired);
 	TRISTATE(tls_autodetect);
 	TRISTATE(tls_sni_required);
+	BISTATE(tls_failed);	// a certificate setup error: no certificate TLS and DTLS for this realm
 #endif
     } __attribute__((__packed__));
     int dns_caching_period;	/* dns caching period */
@@ -485,14 +488,16 @@ struct realm {
     SSL_CTX *dtls;
     SSL_CTX *tls_psk;
     SSL_CTX *dtls_psk;
-    char *tls_cert;
-    char *tls_key;
-    char *tls_pass;
-    char *tls_ciphers;
-    char *tls_cipher_suites;
+    char *tls_cert;		// file or pkcs11 url
+    char *tls_cert_chain;	// file or pkcs11 url
+    char *tls_key;		// file or pkcs11 url
+    char *tls_pass;		// file or pkcs11 pin
+    char *tls_cafile;		// file or pkcs11 url
+    char *tls_ciphers;		// TLS1_2
+    char *tls_cipher_suites;	// TLS1_3
     char *tls_psk_dhe_groups;
-    char *tls_cafile;
     int tls_verify_depth;
+    int tls_min_version;
     struct sni_list *sni_list;
     u_char *alpn_vec;
     size_t alpn_vec_len;
@@ -620,7 +625,8 @@ struct tac_session {
     u_int priv_lvl;		/* requested privilege level */
     char *password;
     char *password_new;
-    char *password_bad;
+    u_char password_bad_salt[16];	/* a failed password: salted hash, not the clear text */
+    u_char password_bad_hash[32];
     char *password_prompt;	/* set by "message PASSWORD" in a rule */
     char *challenge;
     char *motd;
@@ -670,6 +676,7 @@ struct tac_session {
 	BISTATE(revmap_pending);
 	BISTATE(revmap_timedout);
 	BISTATE(enable_getuser);
+	BISTATE(password_bad);
 	BISTATE(password_bad_again);
 	BISTATE(passwd_mustchange);
 	BISTATE(passwd_changeable);
@@ -827,6 +834,8 @@ struct context_logfile {
 void cleanup(struct context *, int);
 void cleanup_later(struct context *);
 void reject_conn(struct context *ctx, const char *hint, const char *func, int line);
+int tls_min_version(struct context *, tac_realm *);
+int tls_lowest_version(struct context *, tac_realm *);
 
 /* acct.c */
 void accounting(tac_session *, tac_pak_hdr *);
@@ -923,6 +932,7 @@ void rad_udp_inject(struct context *);
 ssize_t recv_inject(struct context *ctx, void *buf, size_t len, int flags, enum io_status *status);
 
 void cleanup_session(tac_session *, int);
+void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
@@ -973,6 +983,9 @@ enum token validate_ssh_hash(tac_session *, char *, char **);
 enum token validate_ssh_key_id(tac_session *);
 
 tac_realm *lookup_sni(const char *, size_t, tac_realm *, char **, size_t *);
+#ifdef WITH_SSL
+int set_cert_time_check(X509_VERIFY_PARAM *, const tac_realm *);
+#endif
 
 void eval_args(tac_session *, u_char *, u_char *, size_t);
 
@@ -1009,7 +1022,7 @@ extern int die_when_idle;
 
 char *check_client_bug_invalid_remote_address(tac_session *);
 
-void check_aggregate(tac_realm * r, struct in6_addr *, enum token);
+int check_aggregate(tac_realm * r, struct in6_addr *, enum token);
 
 #endif				/* __HEADERS_H_ */
 /*

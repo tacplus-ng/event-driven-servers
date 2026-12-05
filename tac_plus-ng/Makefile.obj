@@ -6,41 +6,57 @@
 include $(BASE)/Makefile.inc
 
 PROG=tac_plus-ng
+TNGC=tacng_crypt
 
 LIB	+= $(LIB_MAVIS) $(LIB_SSL) $(LIB_CRYPTO) $(LIB_CRYPT) $(LIB_NET) $(LIB_PCRE) $(LIB_TLS)
 
 CFLAGS	+= $(DEF) $(INC) $(INC_SSL) $(INC_PCRE)
 VPATH	= $(BASE)/$(PROG):$(BASE)/misc
 
-ALL = $(PROG)$(EXEC_EXT) install_stage
+ifeq ($(WITH_SSL), 1)
+	TNGC_BIN := $(TNGC)$(EXEC_EXT)
+endif
+
+ALL = $(PROG)$(EXEC_EXT) $(TNGC_BIN) install_stage
 
 all: $(ALL)
 
-main.o: main.c $(BASE)/misc/version.h
-
-OBJ += acct.o authen.o author.o buffer.o config.o config_radius.o dump.o main.o mavis.o
+OBJ = acct.o authen.o author.o buffer.o config.o config_radius.o dump.o main.o mavis.o
 OBJ += packet.o report.o utils.o context.o udp-spoof.o
 
 ifeq ($(WITH_SSL), 1)
 	OBJ += type6.o
 	OBJ += mysha1.o
+	OBJ += tacng_crypt.c
+
+CFLAGS += -DTACNG_CRYPT
+
+$(TNGC)$(EXEC_EXT): $(TNGC).o tacng_crypt_main.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_CRYPTO)
+
+TNGC_PATH := $(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT)
 endif
+
+main.o: main.c $(BASE)/misc/version.h
 
 #mysha1.o: $(BASE)/misc/mysha1.c
 
 $(OBJ): headers.h ../mavis/mavis.h protocol_tacacs.h protocol_radius.h config_radius.h
 
 $(PROG)$(EXEC_EXT): $(OBJ)
-	$(CC) -o $@ $^ $(LIB)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIB)
 
 clean:
-	@rm -f *.o *.bak *~ $(PROG) core.[0-9]* core
+	@rm -f *.o *.bak *~ $(PROG) $(TNGC) core.[0-9]* core
 
 $(INSTALLROOT)$(SBINDIR_DEST):
 	@mkdir -p -m 0755 $@
 
 $(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT): $(PROG)$(EXEC_EXT)
 	$(INSTALL) -m 0755 $< $@ # && ( setcap cap_net_raw,cap_net_bind_service=+ep $@ 2>/dev/null || true )
+
+$(INSTALLROOT)$(BINDIR_DEST)/$(TNGC)$(EXEC_EXT): $(TNGC)$(EXEC_EXT)
+	$(INSTALL) -m 0755 $< $@
 
 $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/:
 	@mkdir -p $@
@@ -51,7 +67,7 @@ $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG).cfg: sample/$(PROG).cfg
 $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG)-simple.cfg: sample/$(PROG)-simple.cfg
 	$(INSTALL) -m 0755 $< $@
 
-install:  $(INSTALLROOT)$(SBINDIR_DEST) $(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT) $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/ $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG).cfg $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG)-simple.cfg install_extra
+install:  $(INSTALLROOT)$(SBINDIR_DEST) $(INSTALLROOT)$(SBINDIR_DEST)/$(PROG)$(EXEC_EXT) $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/ $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG).cfg $(INSTALLROOT)$(ETCDIR_DEST)/mavis/sample/$(PROG)-simple.cfg install_extra $(TNGC_PATH)
 
 install_extra:
 	@$(MAKE) -C $(BASE)/$(PROG)/extra INSTALLROOT=$(BASE)/build/$(OS)$(GITBRANCH_EXT)/fakeroot install

@@ -74,7 +74,7 @@ struct rad_dict {
     int line;
     int id;
     u_int type_len;
-    u_int vendor_len;
+    u_int len_len;
     struct rad_dict_attr *attr;
 };
 

@@ -19,7 +19,31 @@
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
-void spawnd_cleanup_internal(struct spawnd_context *ctx, int fd __attribute__((unused)))
+// the listeners that spawnd_accepted() turned off at the limit of users, when a user slot is free again
+static void spawnd_resume_listeners(void)
+{
+    if (!spawnd_data.listeners_inactive || common_data.users_cur >= common_data.users_max_total)
+	return;
+    logmsg("resuming normal operation");
+    spawnd_data.listeners_inactive = 0;
+    switch (spawnd_data.overload) {
+    case S_queue:
+	for (int i = 0; i < spawnd_data.listeners_max; i++) {
+	    if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
+		listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->listen_backlog);
+	    io_set_i(spawnd_data.listener_arr[i]->io, spawnd_data.listener_arr[i]->fn);
+	}
+	break;
+    case S_reset:
+	for (int i = 0; i < spawnd_data.listeners_max; i++)
+	    spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
+	break;
+    default:;
+    }
+}
+
+// resume = 0 for a worker that sent SCM_DYING: it still serves its users
+static void spawnd_cleanup(struct spawnd_context *ctx, int resume)
 {
     DebugIn(DEBUG_PROC);
 
@@ -41,12 +65,19 @@ void spawnd_cleanup_internal(struct spawnd_context *ctx, int fd __attribute__((u
 	    spawnd_adjust_tracking(common_data.servers_cur, i);
 	    spawnd_data.server_arr[common_data.servers_cur] = NULL;
 	}
+	if (resume)		// a worker that ends gives back its user slots too
+	    spawnd_resume_listeners();
 	set_proctitle(ACCEPT);
     }
 
     free(ctx);
 
     DebugOut(DEBUG_PROC);
+}
+
+void spawnd_cleanup_internal(struct spawnd_context *ctx, int fd __attribute__((unused)))
+{
+    spawnd_cleanup(ctx, 1);
 }
 
 int spawnd_spawn_child(pid_t * pidp)
@@ -148,33 +179,21 @@ static void recv_childmsg(struct spawnd_context *ctx, int cur)
 	switch (sd.type) {
 	case SCM_DONE:
 	    common_data.users_cur -= (((struct scm_data *) &sd))->count, ctx->use -= (((struct scm_data *) &sd))->count;
-	    if (spawnd_data.listeners_inactive) {
-		logmsg("resuming normal operation");
-		spawnd_data.listeners_inactive = 0;
-		switch (spawnd_data.overload) {
-		case S_queue:
-		    for (int i = 0; i < spawnd_data.listeners_max; i++) {
-			if (spawnd_data.listener_arr[i]->listen_backlog != spawnd_data.listener_arr[i]->overload_backlog)
-			    listen(spawnd_data.listener_arr[i]->fn, spawnd_data.listener_arr[i]->listen_backlog);
-			io_set_i(ctx->io, spawnd_data.listener_arr[i]->fn);
-		    }
-		    break;
-		case S_reset:
-		    for (int i = 0; i < spawnd_data.listeners_max; i++)
-			spawnd_bind_listener(spawnd_data.listener_arr[i], spawnd_data.listener_arr[i]->fn);
-		    break;
-		default:;
-		}
-	    }
+	    spawnd_resume_listeners();
 	    set_proctitle(ACCEPT);
 	    break;
 	case SCM_BAD_CFG:
-	    logmsg("Child reported fatal configuration problem. Exiting.");
-	    exit(EX_CONFIG);
-	case SCM_DYING:
-	    spawnd_cleanup_internal(ctx, cur);
+	    if (!spawnd_data.config_read) {	// no worker read this configuration: the start fails
+		logmsg("Child reported fatal configuration problem. Exiting.");
+		exit(EX_CONFIG);
+	    }
+	    logmsg("Child reported fatal configuration problem.");	// as for its exit with EX_CONFIG
 	    break;
-	case SCM_MAX:
+	case SCM_DYING:
+	    spawnd_cleanup(ctx, 0);
+	    break;
+	case SCM_MAX:		// a worker sends it after it read the configuration
+	    spawnd_data.config_read = 1;
 	    max = (((struct scm_data *) &sd))->count;
 	    if (common_data.users_max > max) {
 		common_data.users_max = max;

@@ -37,7 +37,7 @@ dirs:
 	@for D in $(DIRS) ; do $(MAKE) -r -C $$D BASE=$(BASE) || [ ! -d $$D ] || exit 1; done
 
 install: install_doc
-	@for D in $(DIRS) ; do [ ! -d $$D/doc ] || $(MAKE) -r -C $$D BASE=$(BASE) install || exit 1; done
+	@for D in $(DIRS) ; do [ ! -d $$D ] || $(MAKE) -r -C $$D BASE=$(BASE) install || exit 1; done
 
 $(INSTALLROOT)$(DOCDIR_DEST)/railroad: $(BASE)/doc/railroad
 	@mkdir -p -m 0755 $@; for D in $(DIRS) ; do mkdir -p -m 0755 $@/$$D ; $(INSTALL) -m 0644 $</$$D/* $@/$$D ; done

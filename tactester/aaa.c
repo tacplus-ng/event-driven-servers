@@ -466,6 +466,134 @@ static int rad_set_password(u_char **data, size_t *data_len, const char *key, si
     return 0;
 }
 
+#define RAD_PAK_MAX 4096
+
+// the attributes of the command line, from *tp on
+static int rad_add_attributes(struct aaa *aaa, rad_pak_hdr *opkt, u_char **tp)
+{
+    u_char *t = *tp;
+    for (int i = 0; i < aaa->oc; i++) {
+	char *vid_str = alloca(aaa->ov[i].iov_len + 1);
+	memcpy(vid_str, aaa->ov[i].iov_base, aaa->ov[i].iov_len + 1);
+	char *id_str = strchr(vid_str, ':');
+	if (id_str) {
+	    *id_str = 0;
+	    // an "=" before the ":": the ":" is in the value (an IPv6 address), unless a dictionary has this name
+	    if (strchr(vid_str, '=') && !rad_dict_lookup_by_name(vid_str)) {
+		*id_str = ':';
+		id_str = NULL;
+	    }
+	}
+	if (id_str)
+	    id_str++;
+	else {
+	    id_str = vid_str;
+	    vid_str = "";
+	}
+
+	char *v_str = strchr(id_str, '=');
+
+	if (!v_str) {
+	    fprintf(stderr, "RADIUS attribute '%s': missing value\n", (char *) aaa->ov[i].iov_base);
+	    exit(-1);
+	}
+	*v_str++ = 0;
+	char *sep = *vid_str ? ":" : "";	// a message names the attribute without the value: it can be a secret
+
+	struct rad_dict *dict = rad_dict_lookup_by_name(vid_str);
+	if (!dict) {
+	    fprintf(stderr, "RADIUS dictionary '%s' unknown\n", vid_str);
+	    exit(-1);
+	}
+
+	struct rad_dict_attr *attr = rad_dict_attr_lookup_by_name(dict, id_str);
+	if (!attr) {
+	    fprintf(stderr, "RADIUS attribute '%s%s%s' unknown\n", vid_str, sep, id_str);
+	    exit(-1);
+	}
+
+	switch (attr->type) {
+	case S_integer:
+	case S_time:
+	case S_enum:
+	case S_string_keyword:
+	case S_address:
+	case S_ipaddr:
+	case S_ipv4addr:
+	case S_ipv6addr:
+	    break;
+	default:
+	    fprintf(stderr, "RADIUS attribute '%s%s%s': type not supported\n", vid_str, sep, id_str);
+	    exit(-1);
+	}
+
+	// an attribute has a one-byte length, and the packet ends at RAD_PAK_MAX
+	size_t vlen = attr->type == S_string_keyword ? strlen(v_str) : attr->type == S_ipv6addr ? 16 : 4;
+	size_t alen = (*vid_str ? 6 : 0) + dict->type_len + dict->len_len + vlen;
+	if (alen > 255 || alen > (size_t) ((u_char *) opkt + RAD_PAK_MAX - t))
+	    return -1;
+
+	u_char *vlenp = NULL;
+	if (*vid_str) {
+	    *t++ = RADIUS_A_VENDOR_SPECIFIC;
+	    vlenp = t;
+	    *t++ = 6;
+	    u_int u = htonl(attr->dict->id);
+	    memcpy(t, &u, 4);
+	    t += 4;
+	}
+
+	if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
+	    u_int u;
+	    if (isdigit(*v_str)) {
+		u = atoi(v_str);
+	    } else {
+		struct rad_dict_val *val = rad_dict_val_lookup_by_name(attr, v_str);
+		if (!val) {
+		    fprintf(stderr, "RADIUS value '%s' not found (attribute: %s)", v_str, attr->name.txt);
+		    exit(-1);
+		}
+		u = val->id;
+	    }
+	    t = set_uint(t, attr->id, dict->type_len);
+	    t = set_uint(t, 4 + dict->type_len + dict->len_len, dict->len_len);
+	    u = htonl(u);
+	    memcpy(t, &u, 4);
+	    t += 4;
+	} else if (attr->type == S_string_keyword) {
+	    size_t val_len = strlen(v_str);
+	    t = set_uint(t, attr->id, dict->type_len);
+	    t = set_uint(t, val_len + dict->type_len + dict->len_len, dict->len_len);
+	    memcpy(t, v_str, val_len);
+	    t += val_len;
+	} else if (attr->type == S_address || attr->type == S_ipaddr || attr->type == S_ipv4addr) {
+	    t = set_uint(t, attr->id, dict->type_len);
+	    t = set_uint(t, 4 + dict->type_len + dict->len_len, dict->len_len);
+	    u_char ipv4[4];
+	    if (!inet_pton(AF_INET, v_str, ipv4)) {
+		fprintf(stderr, "IPv4 address %s not recognized\n", v_str);
+		exit(-1);
+	    }
+	    memcpy(t, ipv4, 4);
+	    t += 4;
+	} else if (attr->type == S_ipv6addr) {
+	    t = set_uint(t, attr->id, dict->type_len);
+	    t = set_uint(t, 16 + dict->type_len + dict->len_len, dict->len_len);
+	    u_char ipv6[16];
+	    if (!inet_pton(AF_INET6, v_str, ipv6)) {
+		fprintf(stderr, "IPv6 address %s not recognized\n", v_str);
+		exit(-1);
+	    }
+	    memcpy(t, ipv6, 16);
+	    t += 16;
+	}
+	if (vlenp)		// type, length and vendor id of the Vendor-Specific attribute, then the attribute
+	    *vlenp = t - vlenp + 1;
+    }
+    *tp = t;
+    return 0;
+}
+
 static int aaa_got(struct aaa *aaa, u_char * data, size_t data_len);
 
 static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char *remotetty, char *pass)
@@ -479,7 +607,6 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
     if (user_len > 253 || remotetty_len > 253 || remoteaddr_len > 253 || pass_len > 253)
 	return -1;
 
-#define RAD_PAK_MAX 4096
     rad_pak_hdr *opkt = alloca(RAD_PAK_MAX);
     memset(opkt, 0, RAD_PAK_MAX);
 
@@ -489,7 +616,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
     else
 	opkt->identifier = aaa->conn->id++;
 
-    u_char *t = (u_char *) opkt + RADIUS_HDR_SIZE;
+    u_char *t = RADIUS_DATA(opkt);
     *t++ = (u_char) RADIUS_A_USER_NAME;
     *t++ = (u_char) user_len + 2;
     memcpy(t, user, user_len);
@@ -535,102 +662,12 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	t += 4;
     }
 
-    for (int i = 0; i < aaa->oc; i++) {
-	char *vid_str = alloca(aaa->ov[i].iov_len + 1);
-	memcpy(vid_str, aaa->ov[i].iov_base, aaa->ov[i].iov_len + 1);
-	char *id_str = strchr(vid_str, ':');
-
-	if (id_str) {
-	    *id_str = 0;
-	    id_str++;
-	} else {
-	    id_str = vid_str;
-	    vid_str = "";
-	}
-
-	char *v_str = strchr(id_str, '=');
-
-	if (!v_str) {
-	    fprintf(stderr, "RADIUS attribute '%s': missing value\n", (char *) aaa->ov[i].iov_base);
-	    exit(-1);
-	}
-	*v_str++ = 0;
-
-	struct rad_dict *dict = rad_dict_lookup_by_name(vid_str);
-	if (!dict) {
-	    fprintf(stderr, "RADIUS dictionary '%s' unknown\n", vid_str);
-	    exit(-1);
-	}
-
-	struct rad_dict_attr *attr = rad_dict_attr_lookup_by_name(dict, id_str);
-	if (!attr) {
-	    fprintf(stderr, "RADIUS attribute '%s' unknown\n", (char *) aaa->ov[i].iov_base);
-	    exit(-1);
-	}
-
-	u_char *vlenp = NULL;
-	if (*vid_str) {
-	    *t++ = RADIUS_A_VENDOR_SPECIFIC;
-	    vlenp = t;
-	    *t++ = 6;
-	    u_int u = htonl(attr->dict->id);
-	    memcpy(t, &u, 4);
-	    t += 4;
-	}
-
-	u_char *t_start = t;
-
-	if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
-	    u_int u;
-	    if (isdigit(*v_str)) {
-		u = atoi(v_str);
-	    } else {
-		struct rad_dict_val *val = rad_dict_val_lookup_by_name(attr, v_str);
-		if (!val) {
-		    fprintf(stderr, "RADIUS value '%s' not found (attribute: %s)", v_str, attr->name.txt);
-		    exit(-1);
-		}
-		u = val->id;
-	    }
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 4 + dict->type_len + dict->vendor_len, dict->type_len);
-	    u = htonl(u);
-	    memcpy(t, &u, 4);
-	    t += 4;
-	} else if (attr->type == S_string_keyword) {
-	    size_t val_len = strlen(v_str);
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, val_len + dict->type_len + dict->vendor_len, dict->type_len);
-	    memcpy(t, v_str, val_len);
-	    t += val_len;
-	} else if (attr->type == S_address || attr->type == S_ipaddr || attr->type == S_ipv4addr) {
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 4 + dict->type_len + dict->vendor_len, dict->type_len);
-	    u_char ipv4[4];
-	    if (!inet_pton(AF_INET, v_str, ipv4)) {
-		fprintf(stderr, "IPv4 address %s not recognized\n", v_str);
-		exit(-1);
-	    }
-	    memcpy(t, ipv4, 4);
-	    t += 4;
-	} else if (attr->type == S_ipv6addr) {
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 16 + dict->type_len + dict->vendor_len, dict->type_len);
-	    u_char ipv6[16];
-	    if (!inet_pton(AF_INET6, v_str, ipv6)) {
-		fprintf(stderr, "IPv6 address %s not recognized\n", v_str);
-		exit(-1);
-	    }
-	    memcpy(t, ipv6, 16);
-	    t += 16;
-	}
-	if (vlenp)
-	    *vlenp = t - t_start;
-    }
+    if (rad_add_attributes(aaa, opkt, &t))
+	return -1;
 
     opkt->length = htons(t - (u_char *) opkt);
     if (!radius11) {
-	if (t + 18 - (u_char *) opkt >= RAD_PAK_MAX)
+	if ((size_t) (t - (u_char *) opkt) + 18 > RAD_PAK_MAX)
 	    return -1;
 	*t++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*t++ = 18;
@@ -657,7 +694,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 
     if (RADIUS_HDR_SIZE + ipkt_len > RAD_PAK_MAX)
 	return -1;
-    if (conn_read(aaa->conn, (u_char *) ipkt + RADIUS_HDR_SIZE, ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
+    if (conn_read(aaa->conn, RADIUS_DATA(ipkt), ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
 	return -1;
 
     if (radius11) {
@@ -683,7 +720,7 @@ static int aaa_authc_radius(struct aaa *aaa, char *user, char *remoteaddr, char 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
 
 	u_char ima[16];
-	u_char *t = (u_char *) ipkt + RADIUS_HDR_SIZE;
+	u_char *t = RADIUS_DATA(ipkt);
 	int ma_found = 0;
 	while (t < (u_char *) ipkt + ipkt_len) {
 	    if (*t == RADIUS_A_MESSAGE_AUTHENTICATOR) {
@@ -738,7 +775,6 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
     if (user_len > 253 || remotetty_len > 253 || remoteaddr_len > 253)
 	return -1;
 
-#define RAD_PAK_MAX 4096
     rad_pak_hdr *opkt = alloca(RAD_PAK_MAX);
     memset(opkt, 0, RAD_PAK_MAX);
 
@@ -748,7 +784,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
     else
 	opkt->identifier = aaa->conn->id++;
 
-    u_char *t = (u_char *) opkt + RADIUS_HDR_SIZE;
+    u_char *t = RADIUS_DATA(opkt);
     *t++ = (u_char) RADIUS_A_USER_NAME;
     *t++ = (u_char) user_len + 2;
     memcpy(t, user, user_len);
@@ -771,103 +807,12 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	t += 4;
     }
 
-    for (int i = 0; i < aaa->oc; i++) {
-	char *vid_str = alloca(aaa->ov[i].iov_len + 1);
-	memcpy(vid_str, aaa->ov[i].iov_base, aaa->ov[i].iov_len + 1);
-	char *id_str = strchr(vid_str, ':');
-
-	if (id_str) {
-	    *id_str = 0;
-	    id_str++;
-	} else {
-	    id_str = vid_str;
-	    vid_str = "";
-	}
-
-	char *v_str = strchr(id_str, '=');
-
-	if (!v_str) {
-	    fprintf(stderr, "RADIUS attribute '%s': missing value\n", (char *) aaa->ov[i].iov_base);
-	    exit(-1);
-	}
-	*v_str++ = 0;
-
-	struct rad_dict *dict = rad_dict_lookup_by_name(vid_str);
-	if (!dict) {
-	    fprintf(stderr, "RADIUS dictionary '%s' unknown\n", vid_str);
-	    exit(-1);
-	}
-
-	struct rad_dict_attr *attr = rad_dict_attr_lookup_by_name(dict, id_str);
-	if (!attr) {
-	    fprintf(stderr, "RADIUS attribute '%s' unknown\n", (char *) aaa->ov[i].iov_base);
-	    exit(-1);
-	}
-
-	u_char *vlenp = NULL;
-	if (*vid_str) {
-	    *t++ = RADIUS_A_VENDOR_SPECIFIC;
-	    vlenp = t;
-	    *t++ = 6;
-	    u_int u = htonl(attr->dict->id);
-	    memcpy(t, &u, 4);
-	    t += 4;
-	}
-
-	u_char *t_start = t;
-
-	if (attr->type == S_integer || attr->type == S_time || attr->type == S_enum) {
-	    u_int u;
-	    if (isdigit(*v_str)) {
-		u = atoi(v_str);
-	    } else {
-		struct rad_dict_val *val = rad_dict_val_lookup_by_name(attr, v_str);
-		if (!val) {
-		    fprintf(stderr, "RADIUS value '%s' not found (attribute: %s)", v_str, attr->name.txt);
-		    exit(-1);
-		}
-		u = val->id;
-	    }
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 4 + dict->type_len + dict->vendor_len, dict->type_len);
-	    u = htonl(u);
-	    memcpy(t, &u, 4);
-	    t += 4;
-	} else if (attr->type == S_string_keyword) {
-	    size_t val_len = strlen(v_str);
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, val_len + dict->type_len + dict->vendor_len, dict->type_len);
-	    memcpy(t, v_str, val_len);
-	    t += val_len;
-	} else if (attr->type == S_address || attr->type == S_ipaddr || attr->type == S_ipv4addr) {
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 4 + dict->type_len + dict->vendor_len, dict->type_len);
-	    u_char ipv4[4];
-	    if (!inet_pton(AF_INET, v_str, ipv4)) {
-		fprintf(stderr, "IPv4 address %s not recognized\n", v_str);
-		exit(-1);
-	    }
-	    memcpy(t, ipv4, 4);
-	    t += 4;
-	} else if (attr->type == S_ipv6addr) {
-	    t = set_uint(t, attr->id, dict->type_len);
-	    t = set_uint(t, 16 + dict->type_len + dict->vendor_len, dict->type_len);
-	    u_char ipv6[16];
-	    if (!inet_pton(AF_INET6, v_str, ipv6)) {
-		fprintf(stderr, "IPv6 address %s not recognized\n", v_str);
-		exit(-1);
-	    }
-	    memcpy(t, ipv6, 16);
-	    t += 16;
-	}
-	if (vlenp)
-	    *vlenp = t - t_start;
-    }
+    if (rad_add_attributes(aaa, opkt, &t))
+	return -1;
 
     opkt->length = htons(t - (u_char *) opkt);
     if (!radius11) {
-#if 0
-	if (t + 18 - (u_char *) opkt >= RAD_PAK_MAX)
+	if ((size_t) (t - (u_char *) opkt) + 18 > RAD_PAK_MAX)
 	    return -1;
 	*t++ = RADIUS_A_MESSAGE_AUTHENTICATOR;
 	*t++ = 18;
@@ -877,7 +822,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	u_int ma_len = 16;
 	opkt->length = htons(t - (u_char *) opkt);
 	HMAC(EVP_md5(), aaa->conn->key, strlen(aaa->conn->key), (u_char *) opkt, t - (u_char *) opkt, ma, &ma_len);
-#endif
+	// RFC 2866 3: the Request Authenticator is computed last, over 16 zero octets
 	struct iovec iov[2] = {
 		{.iov_base = opkt,.iov_len = t - (u_char *) opkt },
 		{.iov_base = aaa->conn->key,.iov_len = strlen(aaa->conn->key) }
@@ -900,7 +845,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 
     if (RADIUS_HDR_SIZE + ipkt_len > RAD_PAK_MAX)
 	return -1;
-    if (conn_read(aaa->conn, (u_char *) ipkt + RADIUS_HDR_SIZE, ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
+    if (conn_read(aaa->conn, RADIUS_DATA(ipkt), ipkt_len - RADIUS_HDR_SIZE) != (ssize_t) (ipkt_len - RADIUS_HDR_SIZE))
 	return -1;
 
     if (radius11) {
@@ -925,7 +870,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
 	u_char ima[16];
-	u_char *t = (u_char *) ipkt + RADIUS_HDR_SIZE;
+	u_char *t = RADIUS_DATA(ipkt);
 	int ma_found = 0;
 	while (t < (u_char *) ipkt + ipkt_len) {
 	    if (*t == RADIUS_A_MESSAGE_AUTHENTICATOR) {

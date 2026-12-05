@@ -96,6 +96,7 @@
 #include "mavis.h"
 #include "spawnd_headers.h"
 #include "misc/strops.h"
+#include "tac_plus-ng/tacng_crypt.h"
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -599,8 +600,8 @@ static void buf_add(struct sym *sym, char c)
     if (sym->pos >= (int) sizeof(sym->buf)) {
 	sym->buf[sizeof(sym->buf) - 1] = '\0';
 	parse_error(sym, "Line too long: sym=[%s%s%s] buf='%s%.*s%s'",
-		    common_data.font_red, codestring[sym->code].txt, common_data.font_plain, common_data.font_blue, sym->pos, sym->buf,
-		    common_data.font_plain);
+		    common_data.font_red, codestring[sym->code].txt, common_data.font_plain,
+		    common_data.font_blue, sym->pos, sym->buf, common_data.font_plain);
     }
     sym->buf[sym->pos++] = c;
 }
@@ -672,6 +673,13 @@ void sym_get(struct sym *sym)
 {
     if (sym->token_chain) {
 	struct token_list *token_list = sym->token_chain->list;
+	if (!token_list) { /* empty alias: pop the chain */
+	    struct token_chain *chain = sym->token_chain->next;
+	    free(sym->token_chain);
+	    sym->token_chain = chain;
+	    sym_get(sym);
+	    return;
+	}
 	strncpy(sym->buf, token_list->buf, sizeof(sym->buf));
 	sym->code = token_list->code;
 	report_cfg_error(LOG_DEBUG, DEBUG_PARSE_FLAG,
@@ -1135,35 +1143,44 @@ enum token keycode(char *keyword)
 
 int parse_int(struct sym *sym)
 {
-    int i;
-    char c;
-
-    int r = sscanf(sym->buf, "%d%c", &i, &c);
-    if (r == 2 && i == 0 && (c == 'x' || c == 'X'))
-	r = sscanf(sym->buf, "%x%c", &i, &c);
-    switch (r) {
-    case 2:
-	switch (c) {
-	default:
-	    goto bye;
-	case 'g':
-	case 'G':
-	    i <<= 10;
-	case 'm':
-	case 'M':
-	    i <<= 10;
-	case 'k':
-	case 'K':
-	    i <<= 10;
-	}
-    case 1:
-	sym_get(sym);
-	return i;
-    default:
-      bye:
+    char *s = sym->buf;
+    int negative = (*s == '-');
+    if (*s == '-' || *s == '+')
+	s++;
+    if (!isdigit((int) *s)) {
 	parse_error(sym, "expected an integer, but got '%s'", sym->buf);
 	return -1;
     }
+    int base = (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10;
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, base);
+    int shift = 0;
+    switch (*end) {
+    case 'g':
+    case 'G':
+	shift += 10;
+	/* FALLTHROUGH */
+    case 'm':
+    case 'M':
+	shift += 10;
+	/* FALLTHROUGH */
+    case 'k':
+    case 'K':
+	shift += 10;
+	end++;
+    }
+    if (*end)
+	parse_error(sym, "expected an integer, but got '%s'", sym->buf);
+    if (negative && shift)
+	parse_error(sym, "a negative integer takes no binary prefix");
+    unsigned long long max = negative ? (unsigned long long) INT_MAX + 1 : INT_MAX;
+    if (errno || v > (max >> shift))
+	parse_error(sym, "integer value too large");
+    sym_get(sym);
+    if (negative)
+	return v > INT_MAX ? INT_MIN : -(int) v;
+    return (int) (v << shift);
 }
 
 u_int parse_uint(struct sym *sym)
@@ -1267,7 +1284,8 @@ void report_cfg_error(int priority, int level, char *fmt, ...)
     }
 
     if ((common_data.debug & level) /*|| common_data.parse_only */ ) {
-	if (common_data.debugtty || common_data.debugstderr) {
+	// "-P" prints an error on stderr also when stderr is not a terminal
+	if (common_data.debugtty || common_data.debugstderr || (common_data.parse_only && (priority & LOG_PRIMASK) != LOG_DEBUG)) {
 	    fprintf(stderr, "%ld: %s\n", (long int) common_data.pid, msg);
 	    fflush(stderr);
 	} else
@@ -3010,6 +3028,9 @@ void mavis_module_parse_action(mavis_ctx *mcx, struct sym *sym)
 static char *(*type6_decryptfun)(const char *encoded, const char *master_key) = NULL;
 static void (*type6_not_decrypted)(struct mavis_setenv *, int) = NULL;
 static char *type6_masterkey = NULL;
+static char *(*tacng_decryptfun)(const char *encoded, const char *master_key) = NULL;
+static void (*tacng_not_decrypted)(struct mavis_setenv *, int) = NULL;
+static char *tacng_masterkey = NULL;
 
 void mavis_set_type6(char *(*fun)(const char *, const char *), void (*not_decrypted)(struct mavis_setenv *, int key_set), char *master_key)
 {
@@ -3018,14 +3039,26 @@ void mavis_set_type6(char *(*fun)(const char *, const char *), void (*not_decryp
     type6_masterkey = master_key;
 }
 
-static char *mavis_decrypt_type6(char *in)
+void mavis_set_tacng(char *(*fun)(const char *, const char *), void (*not_decrypted)(struct mavis_setenv *, int key_set), char *master_key)
 {
-    return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
+    tacng_decryptfun = fun;
+    tacng_not_decrypted = not_decrypted;
+    tacng_masterkey = master_key;
 }
 
-int mavis_type6_decrypts(char *in)
+static char *mavis_decrypt_type6_or_tacng(char *in)
 {
-    char *d = mavis_decrypt_type6(in);
+    if (in) {
+	if (!strncmp(in, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN))
+	    return (tacng_decryptfun && tacng_masterkey) ? tacng_decryptfun(in, tacng_masterkey) : NULL;
+	return (type6_decryptfun && type6_masterkey) ? type6_decryptfun(in, type6_masterkey) : NULL;
+    }
+    return NULL;
+}
+
+int mavis_type6_or_tacng_decrypts(char *in)
+{
+    char *d = mavis_decrypt_type6_or_tacng(in);
     if (!d)
 	return 0;
     free(d);
@@ -3067,7 +3100,7 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
     for (int i = 0; i < count; i++) {
 	free((*env)[i]);
 	int name_len = (int) (strchr(in[i].parsed, '=') - in[i].parsed);
-	char *d = in[i].raw ? mavis_decrypt_type6(in[i].raw) : NULL;
+	char *d = in[i].raw ? mavis_decrypt_type6_or_tacng(in[i].raw) : NULL;
 	if (d) {
 	    size_t len = name_len + strlen(d) + 2;
 	    (*env)[i] = Xcalloc(1, len);
@@ -3075,8 +3108,15 @@ void mavis_setenv_init(char ***env, struct mavis_setenv *in, int count)
 	    free(d);
 	    continue;
 	}
-	if (in[i].raw && type6_not_decrypted)
-	    type6_not_decrypted(&in[i], type6_masterkey != NULL);
+	if (in[i].raw) {
+	     if (!strncmp(in[i].raw, TACNG_CRYPT_PREFIX, TACNG_CRYPT_PREFIX_LEN)) {
+		if (tacng_not_decrypted)
+		     tacng_not_decrypted(&in[i], tacng_masterkey != NULL);
+	     } else {
+		if (type6_not_decrypted)
+		     type6_not_decrypted(&in[i], type6_masterkey != NULL);
+	     }
+	}
 	(*env)[i] = Xstrdup(in[i].parsed);
     }
 }

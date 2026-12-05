@@ -28,9 +28,12 @@
 
 """Authentication: ASCII login, PAP, CHAP, enable; transport corner cases (MS-CHAP: test_issue263.py)."""
 
+import os
 import re
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 from tactest import DaemonError, DaemonTestCase, config, features, tacacs
 from tactest.daemon import READY_TIMEOUT, parse_only
@@ -96,6 +99,42 @@ class AsciiLogin(DaemonTestCase):
 
     def test_enable_wrong_password_fails(self):
         r = self.connect().enable("wrong", user="alice")
+        self.assertEqual(r.status_name, "FAIL", r)
+
+
+class EnforcedEnableLogin(DaemonTestCase):
+    """anonymous-enable = deny asks for user and login password; enable = login then reuses that password.
+
+    do_enable_getuser() checks the login password, and do_enable_login()
+    checks it again. When check_access() erased a permitted password, the
+    second check compared an empty string, and the enable request failed.
+    """
+
+    CONFIG = """
+	device enforced {
+		address = 127.0.0.12
+		key = tactest
+		anonymous-enable = deny
+	}
+	user bob {
+		password login = clear bobpw
+		enable = login
+	}
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_enable_with_the_login_password(self):
+        s = self.connect(source="127.0.0.12").session()
+        first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
+        r = s.dialog(first, {"GETUSER": ["bob"], "GETPASS": ["bobpw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
+
+    def test_wrong_login_password_fails(self):
+        s = self.connect(source="127.0.0.12").session()
+        first = s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII, service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15)
+        r = s.dialog(first, {"GETUSER": ["bob"], "GETPASS": ["wrong"]})
         self.assertEqual(r.status_name, "FAIL", r)
 
 
@@ -256,6 +295,92 @@ class MaxRounds(DaemonTestCase):
         r = s.cont("alicepw")
         self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Too many rounds."), r)
         self.assertTrue(c.closed(), "the connection stays open")
+
+
+class RulesetPasswordCondition(DaemonTestCase):
+    """A "password" condition of the ruleset sees the password of the login, for every type of stored password.
+
+    compare_pwdat() erased the password after the comparison, and
+    check_access() evaluates the ruleset after it: the condition saw an
+    empty password, and the permit rule did not match.
+    """
+
+    CONFIG = """
+	user clear { password login = clear goodpw }
+	user sha512 { password login = crypt $$6$$tactestsalt$$qVHnXCein9TuHEM0Vb3Ei/LO2KF8TLDa/HMmKbdftWlgtYb34NLA12CVeCco0mJ0XCp2Fkqkt5jZJvAQx2urq0 }
+	user md5 { password login = crypt $$1$$tactest$$HvVmMA2wbY9iaIOXGcQi01 }
+	ruleset {
+		rule { script { if (password == goodpw) permit deny } }
+	}
+"""
+
+    def test_password_condition_after_the_comparison(self):
+        for user in ("clear", "sha512", "md5"):
+            with self.subTest(user=user):
+                self.assertEqual(self.connect().ascii_login(user, "goodpw").status_name, "PASS")
+
+
+class IdenticalRetryThenCorrectPassword(DaemonTestCase):
+    """After the denial of an identical retry, the next password of the dialog is checked.
+
+    The denial erases the retried password and clears session->password.
+    This test runs that branch and a later attempt in the same session; it
+    passes also without the erase, which only a scan of the worker memory
+    shows.
+    """
+
+    CONFIG = """
+	device retries {
+		address = 127.0.0.66
+		key = tactest
+		password max-attempts = 3
+	}
+	user alice { password login = clear alicepw }
+	ruleset { rule { script { permit } } }
+"""
+
+    def test_identical_retry_then_correct_password(self):
+        r = self.connect(source="127.0.0.66").ascii_login("alice", ["bad", "bad", "alicepw"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "GETPASS", "PASS"], r)
+        log = self.wait_log("authentication", "shell login succeeded")
+        self.assertIn("shell login failed (retry with identical password)", log)
+
+
+@unittest.skipUnless("openssl3" in features(), "the OpenSSL configuration that removes SHA-256 needs OpenSSL 3")
+class FailedPasswordHashWithoutSha256(DaemonTestCase):
+    """OpenSSL gives no SHA-256: the daemon logs it and keeps no hash of the failed password.
+
+    password_bad_digest() ignored the results of the EVP calls. check_access()
+    then marked the hash as valid although nothing had written it, and the
+    next attempt compared it with an unwritten buffer on the stack. An OpenSSL
+    configuration that asks for FIPS implementations, without a FIPS provider,
+    makes the fetch of SHA-256 fail.
+    """
+
+    CONFIG = None
+    OPENSSL_CNF = "openssl_conf = init\n[init]\nalg_section = evp\n[evp]\ndefault_properties = fips=yes\n"
+    DEBUG_AUTHEN = 1 << 2
+
+    def test_no_retry_hash_without_sha256(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".cnf") as cnf:
+            cnf.write(self.OPENSSL_CNF)
+            cnf.flush()
+            with mock.patch.dict(os.environ, {"OPENSSL_CONF": cnf.name}):
+                d = self.start_daemon("""
+	device retries {
+		address = 127.0.0.66
+		key = tactest
+		password max-attempts = 3
+	}
+	user alice { password login = clear alicepw }
+	ruleset { rule { script { permit } } }
+""", debug=self.DEBUG_AUTHEN)
+                r = self.connect(daemon=d, source="127.0.0.66").ascii_login("alice", ["bad", "bad", "alicepw"])
+        self.assertEqual(r.statuses, ["GETPASS", "GETPASS", "GETPASS", "PASS"], r)
+        log = self.wait_log("authentication", "shell login succeeded", daemon=d)
+        self.assertNotIn("retry with identical password", log)
+        with open(d.stderr_path) as f:
+            self.assertIn("no hash of the failed password", f.read())
 
 
 # "alicepw", "enablepw" and "naskey", encrypted with the type6-key "demo"

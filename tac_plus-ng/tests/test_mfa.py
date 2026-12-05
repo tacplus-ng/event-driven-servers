@@ -9,9 +9,10 @@ forced result.
 """
 
 import os
+import sys
 import unittest
 
-from tactest import SOURCE, DaemonTestCase, Stub
+from tactest import SOURCE, DaemonTestCase, Stub, prefix
 
 DICTIONARY = os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg")
 SECRET = "radsecret"
@@ -181,6 +182,81 @@ class BackendUsers(DaemonTestCase):
                 before = stub.count(user="erin")
                 self.assertEqual(self.connect().pap("erin", password).status_name, status)
                 self.assertEqual([e["type"] for e in stub.requests(user="erin")[before:]], types)
+
+
+# as radmavis (not radmavis-mt): the second factor is the password of the first factor, sent again
+PASSWORD_MFA_BACKEND = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import mavis as M
+
+FIRST = {"alice": "alicepw", "bob": "bobpw"}
+while True:
+	d = M.Mavis()
+	user, tactype = d.av_pairs.get(M.AV_A_USER), d.av_pairs.get(M.AV_A_TACTYPE)
+	if user != "bob" and tactype != M.AV_V_TACTYPE_MFA:
+		d.write(M.MAVIS_DOWN, M.AV_V_RESULT_NOTFOUND, None)
+	elif tactype in (M.AV_V_TACTYPE_AUTH, M.AV_V_TACTYPE_MFA):
+		ok = d.av_pairs.get(M.AV_A_PASSWORD) == FIRST.get(user)
+		d.write(M.MAVIS_FINAL, M.AV_V_RESULT_OK if ok else M.AV_V_RESULT_FAIL, None)
+	else:
+		d.write(M.MAVIS_FINAL, M.AV_V_RESULT_OK, None)
+"""
+
+
+class MfaWithThePassword(DaemonTestCase):
+    """MFA after RADIUS PAP and TACACS+ PAP or ASCII login: the MFA request has the password, as radmavis needs it.
+
+    radmavis sends the password of the first factor to the RADIUS server
+    again for the second factor; without the password it rejects. The
+    erase of the password after the first factor ran before the MFA request,
+    so the request had no password, or an empty one. bob is a user of the
+    backend, alice has a local first factor.
+    """
+
+    CONFIG = None
+    CASES = (("bob", "bobpw", True), ("alice", "alicepw", True), ("bob", "wrong", False))
+
+    def start(self):
+        script = self.scratch_file("backend.py", PASSWORD_MFA_BACKEND)
+        return self.start_daemon(f"""
+	mavis module = external {{
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{script}" "{os.path.join(prefix(), "lib", "mavis")}"
+		childs min = 1
+		childs max = 1
+	}}
+	include = "{DICTIONARY}"
+	device radius-nas {{
+		address = {NAS}
+		key = tactest
+		radius.key = {SECRET}
+	}}
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	mavis mfa = yes
+	user alice {{
+		password login = clear alicepw
+		password pap = login
+		mfa = yes
+	}}
+	ruleset {{ rule {{ script {{ permit }} }} }}
+""", udp=True)
+
+    def test_radius_pap_with_the_second_factor(self):
+        d = self.start()
+        for user, password, ok in self.CASES:
+            with self.subTest(user=user, password=password):
+                r = self.radius(SECRET, daemon=d, source=NAS).access_request(user, password, message_authenticator=True)
+                self.assertEqual(r.code_name, "Access-Accept" if ok else "Access-Reject", r)
+
+    def test_tacacs_with_the_second_factor(self):
+        d = self.start()
+        for user, password, ok in self.CASES:
+            for kind in ("pap", "ascii_login"):
+                with self.subTest(user=user, password=password, kind=kind):
+                    r = getattr(self.connect(daemon=d), kind)(user, password)
+                    self.assertEqual(r.status_name, "PASS" if ok else "FAIL", r)
 
 
 if __name__ == "__main__":

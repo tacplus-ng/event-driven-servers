@@ -148,6 +148,7 @@ cert				S_cert
 certfile			S_certfile
 chalresp			S_chalresp
 cert-file			S_cert_file
+cert-chain			S_cert_chain
 chap				S_chap
 check				S_check
 check-gid			S_checkgid
@@ -230,6 +231,7 @@ maintainer			S_maintainer
 mask				S_mask
 mavis				S_mavis
 max				S_max
+min				S_min
 max-attempts			S_maxattempts
 max-rounds			S_maxrounds
 member				S_member
@@ -326,6 +328,8 @@ transmission-mode		S_transmissionmode
 transmit			S_transmit
 tries				S_tries
 type				S_type
+tacng				S_tacng
+tacng-key			S_tacngkey
 type6-key			S_type6key
 type7-key			S_type7key
 umask				S_umask
@@ -474,6 +478,7 @@ tls.peer.cert.issuer		S_tls_peer_cert_issuer
 tls.peer.cert.subject		S_tls_peer_cert_subject
 tls.peer.cert.san		S_tls_peer_cert_san
 tls.peer.cert.san.validation	S_tls_peer_cert_san_validation
+tls.peer.cert.cn.validation	S_tls_peer_cert_cn_validation
 tls.peer.cert.sha1		S_tls_peer_cert_sha1
 tls.peer.cert.sha256		S_tls_peer_cert_sha256
 tls.peer.cert.validation	S_tls_peer_cert_validation

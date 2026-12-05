@@ -582,11 +582,13 @@ static int author_pak_looks_bogus(struct context *ctx)
     u_int datalength = ntohl(hdr->datalength);
     u_int len = TAC_AUTHOR_REQ_FIXED_FIELDS_SIZE + pak->user_len + pak->port_len + pak->rem_addr_len + pak->arg_cnt;
 
-    int i;
-    for (i = 0; i < (int) pak->arg_cnt && len <= datalength; i++)
+    if (len > datalength)
+	return -1;
+
+    for (int i = 0; i < (int) pak->arg_cnt; i++)
 	len += p[i];
 
-    return (i != pak->arg_cnt) || ((ctx->host->bug_compatibility & CLIENT_BUG_HEADER_LENGTH) ? (len > datalength) : (len != datalength));
+    return ((ctx->host->bug_compatibility & CLIENT_BUG_HEADER_LENGTH) ? (len > datalength) : (len != datalength));
 }
 
 static int accounting_pak_looks_bogus(struct context *ctx)
@@ -597,11 +599,13 @@ static int accounting_pak_looks_bogus(struct context *ctx)
     u_int datalength = ntohl(hdr->datalength);
     u_int len = TAC_ACCT_REQ_FIXED_FIELDS_SIZE + pak->user_len + pak->port_len + pak->rem_addr_len + pak->arg_cnt;
 
-    int i;
-    for (i = 0; i < (int) pak->arg_cnt && len <= datalength; i++)
+    if (len > datalength)
+	return -1;
+
+    for (int i = 0; i < (int) pak->arg_cnt; i++)
 	len += p[i];
 
-    return (i != pak->arg_cnt) || ((ctx->host->bug_compatibility & CLIENT_BUG_HEADER_LENGTH) ? (len > datalength) : (len != datalength));
+    return ((ctx->host->bug_compatibility & CLIENT_BUG_HEADER_LENGTH) ? (len > datalength) : (len != datalength));
 }
 
 static __inline__ tac_session *RB_lookup_session(rb_tree_t *rbt, int session_id)
@@ -728,8 +732,7 @@ void tac_read(struct context *ctx, int cur)
 		ctx->aaa_protocol = S_radius_tcp;
 	    }
 	    if (!ctx->radius_1_1 && !ctx->host->radius_key) {
-		ctx->reset_tcp = BISTATE_YES;
-		cleanup(ctx, cur);
+		reject_conn(ctx, NULL, __func__, __LINE__);	// also cleanup()
 		return;
 	    }
 	}
@@ -1090,15 +1093,22 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
     }
 // Packet looks sane, check message authentiator, if present
     if ((ctx->radius_1_1 == BISTATE_NO) && message_authenticator) {
+	// The Request Authenticator of an Accounting-Request is computed after the Message-Authenticator, over 16 zero octets.
+	int zero_authenticator = (pak->code == RADIUS_CODE_ACCOUNTING_REQUEST);
+	u_char authenticator_original[16];
+	memcpy(authenticator_original, pak->authenticator, 16);
 	for (; ctx->key; ctx->key = ctx->key->next) {
 	    u_char ma_original[16];
 	    u_char ma_calculated[16];
 	    memcpy(ma_original, message_authenticator, 16);
 	    memset(message_authenticator, 0, 16);
+	    if (zero_authenticator)
+		memset(pak->authenticator, 0, 16);
 	    u_int ma_calculated_len = sizeof(ma_calculated);
 	    HMAC(EVP_md5(), ctx->key->key, ctx->key->len, (const unsigned char *) &ctx->in->pak.uchar, ntohs(ctx->in->pak.rad.length),
 		 ma_calculated, &ma_calculated_len);
 	    memcpy(message_authenticator, ma_original, 16);
+	    memcpy(pak->authenticator, authenticator_original, 16);
 	    if (!memcmp(ma_original, ma_calculated, 16)) {
 		if (ctx->key->warn && (ctx->key->warn <= io_now.tv_sec))
 		    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, ctx->key->line);
@@ -1212,12 +1222,7 @@ void rad_read(struct context *ctx, int cur)
     case RADIUS_CODE_STATUS_SERVER:
 	break;
     default:
-	if (
-#ifdef WITH_SSL
-	       !ctx->tls ||
-#endif
-	       ctx->udp)
-	    cleanup(ctx, cur);
+	cleanup(ctx, cur);
 	return;
     }
 
@@ -1438,6 +1443,10 @@ void cleanup_session(tac_session *session, int may_clean_ctx)
 
     if (session->mavis_pending && mcx)
 	mavis_cancel(mcx, session);
+    if (session->password)
+	cleanse_string(session->password);
+    if (session->password_new)
+	cleanse_string(session->password_new);
     mem_destroy(session->mem);
     mem_free(ctx->mem, &session);
     if (((ctx->host->cleanup_when_idle == TRISTATE_YES) && may_clean_ctx)

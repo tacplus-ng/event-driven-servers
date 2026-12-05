@@ -140,8 +140,9 @@ static int verify_mac(const uint8_t *data, size_t data_len, const char *master_k
     uint8_t ka[16];
     aes_ecb_encrypt(md5_digest, ka_input, ka);
 
-    unsigned int hmac_len;
-    uint8_t *digest = HMAC(EVP_sha1(), ka, 16, encrypted, enc_len, NULL, &hmac_len);
+    unsigned int hmac_len = EVP_MAX_MD_SIZE;
+    unsigned char hmac[EVP_MAX_MD_SIZE];
+    uint8_t *digest = HMAC(EVP_sha1(), ka, 16, encrypted, enc_len, hmac, &hmac_len);
     if (!digest)
 	return -1;
 
@@ -236,8 +237,9 @@ char *encrypt_type6(const char *cleartext, const char *master_key)
     uint8_t ka[16];
     aes_ecb_encrypt(md5_digest, ka_input, ka);
 
-    unsigned int hmac_len;
-    uint8_t *digest = HMAC(EVP_sha1(), ka, 16, enc, len, NULL, &hmac_len);
+    unsigned int hmac_len = EVP_MAX_MD_SIZE;
+    unsigned char hmac[EVP_MAX_MD_SIZE];
+    uint8_t *digest = HMAC(EVP_sha1(), ka, 16, enc, len, hmac, &hmac_len);
     if (digest) {
 	uint8_t mac[TYPE6_MAC_LEN];
 	memcpy(mac, digest, TYPE6_MAC_LEN);

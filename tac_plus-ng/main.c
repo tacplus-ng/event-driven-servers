@@ -59,6 +59,13 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+#include <openssl/types.h>
+#include <openssl/evp.h>
+#include <openssl/provider.h>
+OSSL_PROVIDER *ossl_legacy = NULL;
+OSSL_PROVIDER *ossl_default = NULL;
+#endif
 #endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
@@ -94,7 +101,8 @@ static void cleanup_spawnd(struct context *ctx __attribute__((unused)), int cur 
 
 static int compare_session(const void *a, const void *b)
 {
-    return ((tac_session *) a)->session_id - ((tac_session *) b)->session_id;
+    int x = ((tac_session *) a)->session_id, y = ((tac_session *) b)->session_id;
+    return (x > y) - (x < y);
 }
 
 static u_int context_id = 0;
@@ -360,6 +368,10 @@ int main(int argc, char **argv, char **envp)
     cfg_init();
 
     buffer_setsize(0x8000, 0x10);
+#if OPENSSL_VERSION_NUMBER >= 0x30000000
+    ossl_legacy = OSSL_PROVIDER_load(NULL, "legacy");
+    ossl_default = OSSL_PROVIDER_load(NULL, "default");
+#endif
 
     if (!common_data.io)
 	common_data.io = io_init();
@@ -378,6 +390,7 @@ int main(int argc, char **argv, char **envp)
 	report(NULL, LOG_INFO, ~0, "Version " VERSION " initialized");
 
     umask(022);
+    srandom(time(NULL)); // seed random(), whether it's being used or not
 
     mavis_detach();
 
@@ -584,12 +597,33 @@ static void setup_signals()
 
 static tac_realm *set_sd_realm(int, struct scm_data_accept_ext *);
 
+static int haproxy_autodetect(int s, struct scm_data_accept_ext *sd_ext)
+{
+    radixtree_t *rxt = lookup_hosttree(sd_ext->realm);
+    if (rxt) {
+	sockaddr_union peer = { 0 };
+	socklen_t peer_len = sizeof(peer);
+	if (getpeername(s, &peer.sa, &peer_len))
+	    return 0;
+	struct in6_addr a = { 0 };
+	su_ptoh(&peer, &a);
+	check_aggregate(sd_ext->realm, &a, S_device);
+	tac_host *h = radix_lookup(rxt, &a, NULL);
+	if (h)
+	    complete_host(h);
+	else
+	    h = sd_ext->realm->default_host;
+	return (h->haproxy_autodetect == TRISTATE_YES);
+    }
+    return 1;
+}
+
 static void accept_control_singleprocess(int s, struct scm_data_accept *sd)
 {
     struct scm_data_accept_ext sd_ext = {.sd = *sd };
-    tac_realm *r = set_sd_realm(-1, &sd_ext);
+    set_sd_realm(-1, &sd_ext);
     users_inc();
-    if ((sd->flags & SCM_FLAG_HAPROXY) || r->haproxy_autodetect == TRISTATE_YES)
+    if ((sd->flags & SCM_FLAG_HAPROXY) || haproxy_autodetect(s, &sd_ext))
 	accept_control_px(s, &sd_ext);
     else
 	accept_control_raw(s, &sd_ext);
@@ -630,7 +664,7 @@ static void read_px(struct context_px *ctx, int cur)
 	|| ((uint16_t) len < (hlen = ntohs(hdr->len)) + sizeof(struct proxy_hdr_v2))
 	|| (hdr->fam == 0x11 && hlen < 12)
 	|| (hdr->fam == 0x21 && hlen < 36)) {
-	if (ctx->sd.realm->haproxy_autodetect == TRISTATE_YES)
+	if (haproxy_autodetect(cur, &ctx->sd))
 	    try_raw(ctx, cur);
 	else
 	    cleanup_px(ctx, cur);
@@ -763,6 +797,7 @@ static void set_host_by_dn(struct context *ctx, char *in, int *m)
 	    tac_host *h = lookup_host(t, ctx->realm);
 	    if (h) {
 		ctx->host = h;
+	        report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 		*m = c;
 		return;
 	    }
@@ -784,6 +819,7 @@ static void set_host_by_dn(struct context *ctx, char *in, int *m)
 	    tac_host *h = lookup_host(t, ctx->realm);
 	    if (h) {
 		ctx->host = h;
+	        report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 		*m = c;
 		return;
 	    }
@@ -811,6 +847,7 @@ static void set_host_by_cn(struct context *ctx, char *t, int *m)
 	tac_host *h = lookup_host(t, ctx->realm);
 	if (h) {
 	    ctx->host = h;
+	    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 	    *m = c;
 	    return;
 	}
@@ -827,8 +864,10 @@ static void set_host_by_psk_identity(struct context *ctx, char *t)
     char *at = strchr(t, '@');
     if (at) {
 	ctx->host = lookup_host(t, ctx->realm);
-	if (ctx->host)
+	if (ctx->host) {
+	    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 	    return;
+	}
 	t = at + 1;
     }
     set_host_by_cn(ctx, t, NULL);
@@ -932,6 +971,8 @@ static void accept_control_tls(struct context *ctx, int cur)
 	return;
     }
     tac_host *by_address = ctx->host;	// before the PSK branch: "goto done" uses it
+    if (by_address)
+	report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Initial device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
 
 #ifndef OPENSSL_NO_PSK
     if (ctx->tls_psk_identity.txt) {
@@ -981,7 +1022,8 @@ static void accept_control_tls(struct context *ctx, int cur)
 		const u_char *data = ASN1_STRING_get0_data(serial_asn1);
 		int data_len = ASN1_STRING_get_length(serial_asn1);
 #endif
-		for (int i = 0; i < data_len; i++) {
+		char *end = buf + sizeof(buf);
+		for (int i = 0; i < data_len && b < end - 3; i++) {
 		    *b++ = hex[data[i] >> 4];
 		    *b++ = hex[data[i] & 0xf];
 		}
@@ -1253,18 +1295,25 @@ static void accept_control_tls(struct context *ctx, int cur)
 				su_convert(&su, AF_INET);
 				struct in6_addr addr = { };
 				su_ptoh(&su, &addr);
-				if (by_address->tls_peer_cert_san_validation == TRISTATE_YES && memcmp(&addr, &ctx->device_addr, sizeof(addr)))
-				    continue;
-				radixtree_t *rxt = lookup_hosttree(ctx->realm);
-				if (rxt) {
-				    struct in6_addr agg_addr = addr;
-				    check_aggregate(ctx->realm, &agg_addr, S_device);
-				    tac_host *h = radix_lookup(rxt, &agg_addr, NULL);
-				    if (h) {
-					ctx->host = h;
-					prio = CERT_SAN_PRIO;
+				if (by_address->tls_peer_cert_san_validation == TRISTATE_YES) {
+				    if (memcmp(&addr, &ctx->device_addr, sizeof(addr))) {
+					report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert SAN IP address not validated.");
+					continue;
 				    }
-				}
+				    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert SAN IP address validated.");
+				    radixtree_t *rxt = lookup_hosttree(ctx->realm);
+				    if (rxt) {
+					struct in6_addr agg_addr = addr;
+					check_aggregate(ctx->realm, &agg_addr, S_device);
+					tac_host *h = radix_lookup(rxt, &agg_addr, NULL);
+					if (h) {
+					    ctx->host = h;
+					    prio = CERT_SAN_PRIO;
+					    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s (%s:%d)", ctx->host->name.txt, __func__, __LINE__);
+					}
+				    }
+				} else
+				    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert SAN IP address validation not enabled, skipped.");
 			    }
 #undef CERT_SAN_PRIO
 			    continue;
@@ -1299,7 +1348,30 @@ static void accept_control_tls(struct context *ctx, int cur)
 		if (!ctx->host)
 		    set_host_by_dn(ctx, (char *) ctx->tls_peer_cert_subject.txt, NULL);
 
-		// check for cn match:
+		// check for cn match
+		sockaddr_union su = { 0 };
+		if (!ctx->host && ctx->tls_peer_cn.txt && !su_pton(&su, ctx->tls_peer_cn.txt)) {
+		    su_convert(&su, AF_INET);
+		    struct in6_addr addr = { };
+		    su_ptoh(&su, &addr);
+		    if (by_address->tls_peer_cert_cn_validation == TRISTATE_YES) {
+			if (!memcmp(&addr, &ctx->device_addr, sizeof(addr))) {
+			    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert CN IP address validated.");
+			    radixtree_t *rxt = lookup_hosttree(ctx->realm);
+			    if (rxt) {
+				struct in6_addr agg_addr = addr;
+				check_aggregate(ctx->realm, &agg_addr, S_device);
+				tac_host *h = radix_lookup(rxt, &agg_addr, NULL);
+				if (h) {
+				    ctx->host = h;
+				    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Matching device: %s", ctx->host->name.txt);
+				}
+			    }
+			} else
+			    report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert CN IP address not validated.");
+		    } else
+			report(NULL, LOG_DEBUG, DEBUG_PACKET_FLAG, "Cert CN IP address validation not enabled, skipped.");
+		}
 		if (!ctx->host)
 		    set_host_by_cn(ctx, ctx->tls_peer_cn.txt, NULL);
 	    }
@@ -1361,6 +1433,7 @@ void complete_host(tac_host *h)
 	HS(authz_if_authc, TRISTATE_DUNNO);
 	HS(map_pap_to_login, TRISTATE_DUNNO);
 	HS(try_mavis, TRISTATE_DUNNO);
+	HS(haproxy_autodetect, TRISTATE_DUNNO);
 	HS(password_expiry_warning, 0);
 #ifdef WITH_DNS
 	HS(lookup_revmap_nas, TRISTATE_DUNNO);
@@ -1391,6 +1464,7 @@ void complete_host(tac_host *h)
 	HS(authz_if_authc_profile, NULL);
 #ifdef WITH_SSL
 	HS(tls_peer_cert_san_validation, TRISTATE_DUNNO);
+	HS(tls_peer_cert_cn_validation, TRISTATE_DUNNO);
 #ifndef OPENSSL_NO_PSK
 	HS(tls_psk_id, NULL);
 	HS(tls_psk_key, NULL);
@@ -1406,6 +1480,8 @@ void complete_host(tac_host *h)
 	    h->tls_server_cert_type[1] = h->parent->tls_server_cert_type[1];
 	    h->tls_server_cert_type_len = h->parent->tls_server_cert_type_len;
 	}
+	HS(type6key, NULL);
+	HS(tacngkey, NULL);
 #endif
 
 #undef HS
@@ -1484,6 +1560,15 @@ static int X509_verify_cert_post_handshake(SSL *ssl, mem_t *mem, char **reason)
     }
 
     X509_STORE_CTX_set_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx(), ssl);
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(ctx);
+    if (!X509_VERIFY_PARAM_set1(param, SSL_get0_param(ssl))) {
+	*reason = "X509_VERIFY_PARAM_set1";
+	X509_STORE_CTX_free(ctx);
+	X509_free(cert);
+	return 0;
+    }
+    report(NULL, LOG_DEBUG, DEBUG_NET_FLAG, "certificate chain time checks %s",
+           (X509_VERIFY_PARAM_get_flags(param) & X509_V_FLAG_NO_CHECK_TIME) ? "disabled" : "enabled");
 
     int res = X509_verify_cert(ctx);
     if (res != 1) {
@@ -1692,17 +1777,34 @@ static int tls_autodetect_on(tac_realm *r, u_int sd_flags)
     return r->tls_autodetect == TRISTATE_YES || (r->tls_autodetect == TRISTATE_DUNNO && (sd_flags & SCM_FLAG_TLSAUTO));
 }
 
-// the DTLS versions of auto-detection on a listener that names none; none without a DTLS context
-static u_int dtls_autodetect_versions(tac_realm *r)
+// the DTLS versions of auto-detection on a listener that names none
+static u_int dtls_default_versions(void)
 {
-    if (!r->dtls)
-	return 0;
     u_int versions = DTLS1_2_VERSION & 0xff;
 #ifdef DTLS1_3_VERSION
     versions <<= 8;
     versions |= DTLS1_3_VERSION & 0xff;
 #endif
     return versions;
+}
+
+// none without a DTLS context
+static u_int dtls_autodetect_versions(tac_realm *r)
+{
+    return r->dtls ? dtls_default_versions() : 0;
+}
+
+// a TLS or DTLS connection that the realm cannot take
+static void report_tls_refused_as(char *detected, tac_realm *r)
+{
+    report(NULL, LOG_ERR, ~0, "%s but realm %s %s", detected, r->name.txt,
+	   r->tls_failed ? "has no certificate TLS after a TLS setup error" : "isn't configured suitably");
+}
+
+static void report_tls_refused(struct context *ctx)
+{
+    report_tls_refused_as((ctx->tls_autodetect != TRISTATE_YES) ? "spawnd set TLS flag" : (ctx->use_dtls ? "DTLS detected" : "TLS detected"),
+			  ctx->realm);
 }
 #endif
 
@@ -1765,6 +1867,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 	    }
 	}
     }
+
     ctx->rad_acct = (sd_ext->sd.flags & SCM_FLAG_RADACCT) ? BISTATE_YES : BISTATE_NO;
     ctx->aaa_protocol = sd_ext->sd.aaa_protocol;
     ctx->last_io = io_now.tv_sec;
@@ -1817,8 +1920,7 @@ static void accept_control_common(int s, struct scm_data_accept_ext *sd_ext, soc
 
     set_ctx_info(ctx, sd_ext);
 
-    // TLS, PSK and the MAVIS device lookup all need the device of the address
-    if (!ctx->host) {
+    if (!h) {
 	reject_conn(ctx, "host unknown", __func__, __LINE__);
 	return;
     }
@@ -1920,6 +2022,7 @@ static int dtls_ver_ok(u_int ver, u_char v)
 #define TLS_PEEK_LEN 6		// what accept_control_check_tls() reads of a record
 
 // 0x16 (handshake) or 0x17 (application data): a DTLS record of one of the versions, else 0
+// A ClientHello can have the DTLS 1.0 record version for any DTLS version (RFC 6347 4.1).
 static int dtls_record_type(u_int versions, u_char *buf, size_t len)
 {
     if (len < TLS_PEEK_LEN || (buf[0] != 0x16 && buf[0] != 0x17) || buf[1] != 0xfe)
@@ -1944,11 +2047,10 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		return;
 	    next_len = 2;
 	    continue;
-	case 1:		// TLS1.0
+	case 1:		// record version: any {03,XX} (RFC 5246 appendix E.1, RFC 8446 section 5.1)
 	    if (*buf++ != 0x03)
 		return;
-	    if (*buf++ != 0x01)
-		return;
+	    buf++;
 	    next_len = 2;
 	    continue;
 	case 2:		// length, 2 bytes
@@ -1956,8 +2058,9 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		size_t len = *buf++;
 		len <<= 8;
 		len |= *buf++;
-		if (len != (size_t) (buf_end - buf))
+		if (len > (size_t) (buf_end - buf))	// not received completely
 		    return;
+		buf_end = buf + len;	// another record can follow, e.g. a ChangeCipherSpec (RFC 8446 D.4)
 		next_len = 1;
 		continue;
 	    }
@@ -1973,9 +2076,10 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		len |= *buf++;
 		len <<= 8;
 		len |= *buf++;
-		if (len != (size_t) (buf_end - buf))
+		if (len > (size_t) (buf_end - buf))	// in more than one record
 		    return;
-		next_len = 1;
+		buf_end = buf + len;
+		next_len = 2;	// case 5 reads 2 bytes
 		continue;
 	    }
 	case 5:		// TLS1.2
@@ -2022,13 +2126,13 @@ static void get_tls13_hello_identifier(u_char *buf, size_t buf_len, char **ident
 		size_t len = (buf[2] << 8) | buf[3];
 		if (buf[0] == 0x00 && buf[1] == 41) {
 		    buf += 4;
-		    if (buf + len > buf_end)
+		    if (len < 2 || buf + len > buf_end)
 			return;
 		    // identities length
 		    len = *buf++;
 		    len <<= 8;
 		    len |= *buf++;
-		    if (buf + len > buf_end)
+		    if (len < 2 || buf + len > buf_end)
 			return;
 		    len = *buf++;
 		    // identity length
@@ -2066,17 +2170,18 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	    if (ctx->udp)
 		ctx->use_dtls = (dtls == 0x16) ? BISTATE_YES : BISTATE_NO;
 	    else
-		ctx->use_tls = (tmp[1] == 0x03 && tmp[2] == 0x01 && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
+		// RFC 5246 appendix E.1: the record version of a ClientHello can be any {03,XX}
+		ctx->use_tls = (tmp[1] == 0x03 && tmp[5] == 1) ? BISTATE_YES : BISTATE_NO;
 	}
     }
 #ifndef OPENSSL_NO_PSK
     if (ctx->realm->use_tls_psk) {
-	u_char buf[1024];
-	size_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
+	u_char buf[5 + 16384];	// a complete TLS record; a ClientHello with a post-quantum key share has 1500 bytes
+	ssize_t buf_len = recv_inject(ctx, buf, sizeof(buf), MSG_PEEK, NULL);
 	if (buf_len > 0) {
 	    char *identity = NULL;
 	    size_t identity_len = 0;
-	    get_tls13_hello_identifier(buf, buf_len, &identity, &identity_len);
+	    get_tls13_hello_identifier(buf, (size_t) buf_len, &identity, &identity_len);
 	    for (size_t i = 0; i < identity_len; i++)
 		if (!isprint(identity[i]))
 		    identity_len = 0;
@@ -2096,12 +2201,39 @@ static void accept_control_check_tls(struct context *ctx, int cur __attribute__(
 	accept_control_check_tls_final(ctx);
 }
 
+// The lowest TLS version a TLS (not DTLS) connection may negotiate. "tls min version" of the realm,
+// else by the aaa.protocol of the listener: RADIUS over TLS (RFC 6614) allows TLS 1.2, TACACS+ over
+// TLS (RFC 9887) requires TLS 1.3, and so does a listener that doesn't say.
+int tls_min_version(struct context *ctx, tac_realm *r)
+{
+    if (r->tls_min_version > 0)
+	return r->tls_min_version;
+    if (ctx->aaa_protocol == S_radius_tls || (ctx->host->bug_compatibility & CLIENT_BUG_BAD_TLS_VERSION))
+	return TLS1_2_VERSION;
+    return TLS1_3_VERSION;
+}
+
+int tls_lowest_version(struct context *ctx, tac_realm *r)
+{
+    u_int versions = ctx->tls_versions;
+    int ver = TLS1_3_VERSION & 0xff;
+    while (versions) {
+	int tmp = versions & 0xFF;
+	if (ver && tmp < ver)
+	    ver = tmp;
+	versions >>= 8;
+    }
+    ver |= 0x0300;
+    if (ver < tls_min_version(ctx, r))
+	ver = tls_min_version(ctx, r);
+    return ver;
+}
+
 static void accept_control_check_tls_final(struct context *ctx)
 {
     if (ctx->host && (ctx->use_tls || ctx->use_dtls)) {
 	if ((ctx->use_tls && !ctx->realm->tls && !ctx->realm->use_tls_psk) || (ctx->use_dtls && !ctx->realm->dtls && !ctx->realm->use_tls_psk)) {
-	    report(NULL, LOG_ERR, ~0, "%s but realm %s isn't configured suitably",
-		   (ctx->tls_autodetect == TRISTATE_YES) ? "TLS detected" : "spawnd set TLS flag", ctx->realm->name.txt);
+	    report_tls_refused(ctx);
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
@@ -2124,12 +2256,17 @@ static void accept_control_check_tls_final(struct context *ctx)
 
 	if (ssl_ctx)
 	    ctx->tls = SSL_new(ssl_ctx);
+	// the SSL_CTX can be the one of a parent realm, or older than the inherited "tls accept expired"
+	if (ctx->tls && !set_cert_time_check(SSL_get0_param(ctx->tls), ctx->realm)) {
+	    SSL_free(ctx->tls);
+	    ctx->tls = NULL;
+	}
 
 	if (ctx->tls) {
 	    SSL_set_app_data(ctx->tls, ctx);
-	    u_int versions = ctx->tls_versions;
 	    int ver = 0;
 	    if (ctx->udp) {
+		u_int versions = ctx->tls_versions;
 #ifdef DTLS1_3_VERSION
 		ver = DTLS1_3_VERSION & 0xff;
 #else
@@ -2142,16 +2279,8 @@ static void accept_control_check_tls_final(struct context *ctx)
 		    versions >>= 8;
 		}
 		ver |= 0xFE00;
-	    } else {
-		ver = TLS1_3_VERSION & 0xff;
-		while (versions) {
-		    int tmp = versions & 0xFF;
-		    if (ver && tmp < ver)
-			ver = tmp;
-		    versions >>= 8;
-		}
-		ver |= 0x0300;
-	    }
+	    } else
+		ver = tls_lowest_version(ctx, ctx->realm);
 	    SSL_set_min_proto_version(ctx->tls, ver);
 	    SSL_set_fd(ctx->tls, ctx->sock);
 	    SSL_set_session_id_context(ctx->tls, (const unsigned char *) &ctx, sizeof(ctx));
@@ -2176,7 +2305,10 @@ static void accept_control_check_tls_final(struct context *ctx)
 	    }
 	}
 	if (!ctx->tls) {	// "tls psk = yes" without a certificate, and no PSK in the handshake
-	    report(NULL, LOG_ERR, ~0, "%s: no TLS context for realm %s", __func__, ctx->realm->name.txt);
+	    if (ctx->realm->tls_failed)
+		report_tls_refused(ctx);
+	    else
+		report(NULL, LOG_ERR, ~0, "%s: no TLS context for realm %s", __func__, ctx->realm->name.txt);
 	    cleanup(ctx, ctx->sock);
 	    return;
 	}
@@ -2251,13 +2383,22 @@ static int udp_is_dtls(struct scm_data_udp *sd __attribute__((unused)), tac_real
 #ifdef WITH_SSL
     if (!tls_autodetect_on(r, sd->flags))
 	return sd->tls_versions != 0;
-    if (!r->dtls && !r->use_tls_psk)	// accept_control_check_tls_final() refuses DTLS here
+    if (!r->dtls && !(r->use_tls_psk && r->dtls_psk))	// accept_control_check_tls_final() refuses DTLS here; PSK contexts can fail
 	return 0;
     return dtls_record_type(sd->tls_versions ? sd->tls_versions : dtls_autodetect_versions(r), sd->data, sd->data_len) != 0;
 #else
     return 0;
 #endif
 }
+
+#ifdef WITH_SSL
+// a DTLS handshake that udp_is_dtls() refuses after a TLS setup error
+static int udp_dtls_after_tls_error(struct scm_data_udp *sd, tac_realm *r)
+{
+    return r->tls_failed && tls_autodetect_on(r, sd->flags)
+	&& dtls_record_type(sd->tls_versions ? sd->tls_versions : dtls_default_versions(), sd->data, sd->data_len) == 0x16;
+}
+#endif
 
 static void accept_control(struct context *ctx, int cur)
 {
@@ -2300,6 +2441,10 @@ static void accept_control(struct context *ctx, int cur)
 		accept_control_common(s, &sd_ext, NULL, u.sd_udp.data, u.sd_udp.data_len);
 		return;
 	    }
+#ifdef WITH_SSL
+	    if (udp_dtls_after_tls_error(&u.sd_udp, sd_ext.realm))
+		report_tls_refused_as("DTLS detected", sd_ext.realm);
+#endif
 	}
 	// Dropped: later datagrams of this source must not go to a socket nobody reads.
 	if (s > -1)
@@ -2314,7 +2459,7 @@ static void accept_control(struct context *ctx, int cur)
 	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (char *) &one, (socklen_t) sizeof(one));
 	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *) &one, (socklen_t) sizeof(one));
 	set_sd_realm(s, &sd_ext);
-	if ((sd_ext.sd.flags & SCM_FLAG_HAPROXY) || (sd_ext.realm->haproxy_autodetect == TRISTATE_YES))
+	if ((sd_ext.sd.flags & SCM_FLAG_HAPROXY) || haproxy_autodetect(s, &sd_ext))
 	    accept_control_px(s, &sd_ext);
 	else
 	    accept_control_raw(s, &sd_ext);

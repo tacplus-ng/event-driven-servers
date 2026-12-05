@@ -46,6 +46,7 @@ static __inline__ int report_flag_set(tac_session *session, int priority, int le
     int res = (common_data.debug & level) || (session && (session->debug & level));	// debug mode
     res &= common_data.debugtty || common_data.debug_redirected || common_data.syslog_dflt;	//  and output to tty, file or syslog
     res |= common_data.syslog_dflt && (priority != LOG_DEBUG);	// or not in debug mode
+    res |= common_data.parse_only && priority <= LOG_ERR;	// or an error for "-P", also with "syslog default = deny"
     return res;
 }
 
@@ -78,6 +79,15 @@ void report(tac_session *session, int priority, int level, char *fmt, ...)
 
     if (session && session->ctx && session->ctx->device_addr_ascii.txt)
 	device_addr = session->ctx->device_addr_ascii.txt;
+
+    if (common_data.parse_only && priority <= LOG_ERR) {
+	// "-P": an error is printed whatever stderr is (a tty, a pipe, a file), as a syntax error is
+	fprintf(stderr, "%s\n", msg);
+	fflush(stderr);
+	if (common_data.syslog_dflt)
+	    syslog(priority, "%s %s%s", device_addr, priority == LOG_ERR ? "Error: " : "", msg);
+	return;
+    }
 
     if ((common_data.debug & level) || (session && (session->debug & level))) {
 	if (common_data.debug & DEBUG_TACTRACE_FLAG) {

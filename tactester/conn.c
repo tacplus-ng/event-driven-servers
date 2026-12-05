@@ -85,6 +85,8 @@ void conn_free(struct conn *conn)
 	free(conn->peer_cafile);
     if (conn->tls_cipher_suites)
 	free(conn->tls_cipher_suites);
+    if (conn->tls_ciphers)
+	free(conn->tls_ciphers);
     if (conn->tls_psk_dhe_groups)
 	free(conn->tls_psk_dhe_groups);
     if (conn->readbuf)
@@ -187,6 +189,13 @@ void conn_set_tls_peer_ca(struct conn *conn, char *peer_cafile)
     if (conn->peer_cafile)
 	free(conn->peer_cafile);
     conn->peer_cafile = strdup(peer_cafile);
+}
+
+void conn_set_tls_ciphers(struct conn *conn, char *ciphers)
+{
+    if (conn->tls_ciphers)
+	free(conn->tls_ciphers);
+    conn->tls_ciphers = strdup(ciphers);
 }
 
 void conn_set_tls_cipher_suites(struct conn *conn, char *cipher_suites)
@@ -407,9 +416,36 @@ static int psk_use_session_cb(SSL *ssl, const EVP_MD *md __attribute__((unused))
 
 static int conn_apply_tls_options(struct conn *conn)
 {
-    if (conn->tls_cipher_suites) {
+    // the defaults are not kept in conn: conn_free() frees what the setters gave
+    const char *ciphers = conn->tls_ciphers ? conn->tls_ciphers : // TLS1_2, OpenSSL names
+        "ECDHE-ECDSA-AES256-GCM-SHA384" //
+        ":ECDHE-RSA-AES256-GCM-SHA384" //
+        ":ECDHE-ECDSA-AES256-SHA384" //
+        ":ECDHE-RSA-AES256-SHA384" //
+        ":ECDHE-ECDSA-CHACHA20-POLY1305" //
+        ":ECDHE-RSA-CHACHA20-POLY1305" //
+        ":ECDHE-ECDSA-AES128-GCM-SHA256" //
+        ":ECDHE-RSA-AES128-GCM-SHA256" //
+        ":ECDHE-ECDSA-AES128-SHA256" //
+        ":ECDHE-RSA-AES128-SHA256" //
+        ":ECDHE-PSK-CHACHA20-POLY1305"; // for TLS 1.2 PSK without a certificate
+    const char *cipher_suites = conn->tls_cipher_suites ? conn->tls_cipher_suites : // TLS1_3
+        "TLS_AES_256_GCM_SHA384" //
+        ":TLS_CHACHA20_POLY1305_SHA256" //
+        ":TLS_AES_128_GCM_SHA256";
+
+    if (ciphers) {
 #ifdef TLS1_3_VERSION
-	if (!SSL_CTX_set_ciphersuites(conn->ctx, conn->tls_cipher_suites))
+	if (!SSL_CTX_set_cipher_list(conn->ctx, ciphers))
+	    return -1;
+#else
+	return -1;
+#endif
+    }
+
+    if (cipher_suites) {
+#ifdef TLS1_3_VERSION
+	if (!SSL_CTX_set_ciphersuites(conn->ctx, cipher_suites))
 	    return -1;
 #else
 	return -1;
@@ -446,6 +482,17 @@ static int conn_apply_tls_options(struct conn *conn)
     }
 }
 
+static int conn_connect_fail(struct conn *conn)
+{
+    SSL_free(conn->ssl);
+    conn->ssl = NULL;
+    SSL_CTX_free(conn->ctx);
+    conn->ctx = NULL;
+    close(conn->fd);
+    conn->fd = -1;
+    return -1;
+}
+
 int conn_connect(struct conn *conn)
 {
     if (conn->fd > -1)
@@ -457,18 +504,14 @@ int conn_connect(struct conn *conn)
     }
 
     if (su_bind(conn->fd, &conn->su_local)) {
-	close(conn->fd);
-	conn->fd = -1;
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     if (conn_update_timeout(conn))
-	return -1;
+	return conn_connect_fail(conn);
 
     if (su_connect(conn->fd, &conn->su_peer)) {
-	close(conn->fd);
-	conn->fd = -1;
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     if (!conn->tls_version) {
@@ -478,27 +521,25 @@ int conn_connect(struct conn *conn)
 
     conn->ctx = SSL_CTX_new((conn->socket_type == SOCK_STREAM) ? TLS_client_method() : DTLS_client_method());
     if (!conn->ctx) {
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     SSL_CTX_set_options(conn->ctx, SSL_OP_ALL);
     SSL_CTX_set_options(conn->ctx, SSL_OP_NO_QUERY_MTU);
+    X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(conn->ctx), X509_V_FLAG_PARTIAL_CHAIN);
 
     if (conn_apply_tls_options(conn)) {
-	SSL_CTX_free(conn->ctx);
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     if (conn->peer_cafile) {
 #if OPENSSL_VERSION_NUMBER < 0x30000000
 	if (SSL_CTX_load_verify_locations(conn->ctx, conn->peer_cafile, NULL) != 1) {
-	    SSL_CTX_free(conn->ctx);
-	    return -1;
+	    return conn_connect_fail(conn);
 	}
 #else
 	if (SSL_CTX_load_verify_file(conn->ctx, conn->peer_cafile) != 1) {
-	    SSL_CTX_free(conn->ctx);
-	    return -1;
+	    return conn_connect_fail(conn);
 	}
 #endif
 	SSL_CTX_set_verify_depth(conn->ctx, 8);
@@ -515,18 +556,15 @@ int conn_connect(struct conn *conn)
 
     if (conn->client_cert) {
 	if (!SSL_CTX_use_certificate_chain_file(conn->ctx, conn->client_cert)) {
-	    SSL_CTX_free(conn->ctx);
-	    return -1;
+	    return conn_connect_fail(conn);
 	}
 
 	if (!SSL_CTX_use_PrivateKey_file(conn->ctx, conn->client_key ? conn->client_key : conn->client_cert, SSL_FILETYPE_PEM)) {
-	    SSL_CTX_free(conn->ctx);
-	    return -1;
+	    return conn_connect_fail(conn);
 	}
 
 	if (!SSL_CTX_check_private_key(conn->ctx)) {
-	    SSL_CTX_free(conn->ctx);
-	    return -1;
+	    return conn_connect_fail(conn);
 	}
     }
 #ifndef OPENSSL_NO_PSK
@@ -541,8 +579,7 @@ int conn_connect(struct conn *conn)
 
     conn->ssl = SSL_new(conn->ctx);
     if (!conn->ssl) {
-	SSL_CTX_free(conn->ctx);
-	return -1;
+	return conn_connect_fail(conn);
     }
     SSL_set_mtu(conn->ssl, 1456);
     SSL_set_app_data(conn->ssl, conn);
@@ -556,18 +593,14 @@ int conn_connect(struct conn *conn)
     }
     if (conn->alpn) {
 	if (SSL_set_alpn_protos(conn->ssl, conn->alpn, conn->alpn_len))
-	    return -1;
+	    return conn_connect_fail(conn);
     }
     if (!SSL_set_fd(conn->ssl, conn->fd)) {
-	SSL_CTX_free(conn->ctx);
-	SSL_free(conn->ssl);
-	close(conn->fd);
-	conn->fd = -1;
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     if (conn_update_timeout(conn))
-	return -1;
+	return conn_connect_fail(conn);
 
     if (conn->socket_type == SOCK_STREAM)
 	switch (conn->tls_version) {
@@ -609,20 +642,12 @@ int conn_connect(struct conn *conn)
     int res = SSL_connect(conn->ssl);
     if (res != 1) {
 	// SSL_get_error(res)
-	SSL_CTX_free(conn->ctx);
-	SSL_free(conn->ssl);
-	close(conn->fd);
-	conn->fd = -1;
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     if (conn->peer_cafile && (SSL_get_verify_result(conn->ssl) != X509_V_OK)) {
 	// SSL_get_error(res)
-	SSL_CTX_free(conn->ctx);
-	SSL_free(conn->ssl);
-	close(conn->fd);
-	conn->fd = -1;
-	return -1;
+	return conn_connect_fail(conn);
     }
 
     if (conn->alpn) {

@@ -139,6 +139,33 @@
       imperative that the configuration file supplied is syntactically
       correct, as the daemon won't start if there are any parsing
       errors.</para>
+      <para><literal>-P</literal> also loads the TLS files of each realm
+      (<literal>tls cert-file</literal>, <literal>tls key-file</literal>,
+      <literal>tls cert-chain</literal>, <literal>tls ca-file</literal>).
+      A realm without a certificate of its own and without a certificate
+      of a parent realm does not use its <literal>tls ca-file</literal>,
+      so <literal>-P</literal> does not load it.
+      A file that does not load is a configuration error: <literal>-P</literal>
+      prints the realm, the directive, the file and the OpenSSL reason on
+      standard error and exits with code 78 (<literal>EX_CONFIG</literal>).</para>
+      <para>The running daemon does not stop for such an error. Each worker
+      process reads the configuration when it starts. If a TLS file of a
+      realm does not load, the worker logs the error with the realm, the
+      directive and the file, and turns off certificate TLS and DTLS for
+      that realm. It refuses a certificate TLS or DTLS connection that it
+      assigns to that realm, and logs the refusal. It does not use the
+      certificate of a parent realm instead. A child realm without a
+      certificate of its own uses the certificate of its parent, so it has
+      no certificate TLS either. If the worker assigns a connection to that
+      realm before the TLS handshake, it refuses the connection before the
+      handshake, so the SNI (<literal>tls sni</literal>) cannot move it to
+      a child realm with a certificate of its own. TLS-PSK
+      (<literal>tls psk = yes</literal>) has
+      contexts of its own: it keeps working if its own setup succeeds. An
+      error in the TLS-PSK setup turns off TLS-PSK for the realm only.
+      Plain TACACS+ and RADIUS keep working.
+      Use <literal>-P</literal> before a start or a reload to find such an
+      error.</para>
       <para>The <literal>-d</literal> switch enables debugging. You most
       likely don't want to use this. Read the source if you need to.</para>
       <para>The <literal>-i</literal> option is only honoured if the build-in
@@ -2057,6 +2084,16 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>cert-file</emphasis>
             </para>
             <para>Specifies the public part of a TLS server certificate in PEM format.</para>
+            <para>If you're using a PKCS#11 provider this is where you place the cert url (needs to start with <literal>pkcs11:</literal></para>
+          </listitem>
+          <listitem>
+            <para>
+              <literal>tls cert-chain =</literal>
+              <emphasis>cert-chain</emphasis>
+            </para>
+            <para>Specifies the public part of a TLS server certificate chain in PEM format.</para>
+            <para>If you're using a PKCS#11 provider this is where you place the cert chain url (needs to start with <literal>pkcs11:</literal></para>
+            <para>Set it in the same realm as <literal>tls cert-file</literal>. A realm without a certificate uses the TLS context of its parent. A <literal>tls cert-chain</literal> in a realm without a certificate is a configuration error: <literal>-P</literal> reports it, and the running daemon has no certificate TLS for that realm.</para>
           </listitem>
           <listitem>
             <para>
@@ -2064,6 +2101,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>key-file</emphasis>
             </para>
             <para>Specifies the private part (the key) of a TLS server certificate in PEM format.</para>
+            <para>If you're using a PKCS#11 provider this is where you place the key url (needs to start with <literal>pkcs11:</literal></para>
           </listitem>
           <listitem>
             <para>
@@ -2071,6 +2109,7 @@ mavis user filter = __internal__username_acl__ </screen>
               <emphasis>passphrase</emphasis>
             </para>
             <para>Specifies the optional passphrase to decrypt <emphasis>key-file</emphasis>.</para>
+            <para>If you're using a PKCS#11 provider this is where you place the PIN.</para>
           </listitem>
           <listitem>
             <para><literal>tls accept expired =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
@@ -2085,10 +2124,12 @@ mavis user filter = __internal__username_acl__ </screen>
           </listitem>
           <listitem>
             <para>
-              <literal>tls cafile =</literal>
+              <literal>tls ca-file =</literal>
               <emphasis>cafile</emphasis>
             </para>
-            <para>Specifies a file with the CAs to use.</para>
+            <para>Specifies a file with the CAs to use for client verification.</para>
+            <para>If you're using a PKCS#11 provider this is where you place the CA url (needs to start with <literal>pkcs11:</literal></para>
+            <para>A realm without a certificate of its own uses the TLS context of its parent. If such a realm has a <literal>tls ca-file</literal> of its own, it gets TLS contexts of its own: they have the certificate, the key and the chain of the parent, and the CAs of this file. The other TLS settings of these contexts come from the realm, as for a realm with a certificate of its own. For example, <literal>tls ciphers</literal> has the default value if the realm does not set it.</para>
           </listitem>
           <listitem>
             <para>
@@ -2119,8 +2160,11 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>You can choose whether to skip certificate validation (<literal>none</literal>), to check the fingerprint only (<literal>hash</literal>), to validate the full chain (<literal>cert</literal>) or to allow both of the latter (<literal>any</literal>, that's the default).</para>
           </listitem>
           <listitem>
-            <para><literal>tls.peer.cert.san.validation = </literal>(<literal>yes</literal>|<literal>no</literal></para>
-            <para>This option enables SAN IP validation. Defaults to <literal>no</literal>, but enabling it will skip device object selection based on the SAN IP if the latter doesn't equal the peer IP. Not sure whether there's a use case for this at all.</para>
+            <para><literal>tls.peer.cert.cn.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
+            <para><literal>tls.peer.cert.san.validation = </literal>(<literal>yes</literal>|<literal>no</literal>)</para>
+            <para>These options control the device selection by an IP address in the client certificate. Both default to <literal>no</literal>. The daemon reads them from the device that the peer address selects, so set them at realm level or for that device or one of its parents.</para>
+            <para><literal>tls.peer.cert.san.validation</literal> applies to the IP address SANs. With <literal>yes</literal>, an IP address SAN selects a device only if it is equal to the peer address. With <literal>no</literal>, the daemon ignores the IP address SANs. The DNS and directory name SANs do not depend on this option.</para>
+            <para><literal>tls.peer.cert.cn.validation</literal> applies to a CN that is an IP address. The daemon examines the CN only if the SANs and the subject selected no device. With <literal>yes</literal>, the CN address selects a device only if it is equal to the peer address. With <literal>no</literal>, the daemon does not select a device by the CN address. If the CN address selects no device, the daemon uses the CN as a device name.</para>
           </listitem>
           <listitem>
             <para>
@@ -2151,18 +2195,21 @@ mavis user filter = __internal__username_acl__ </screen>
           <listitem>
             <para><literal>tls psk =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
             <para>This enables PSK support at realm level, if supported by your OpenSSL version. Please note that PSK and cert-based authentication are mutually exclusive in OpenSSL, and a dedicated listener configuration with <literal>tls psk = yes</literal> in <emphasis role="bold">spawnd</emphasis> context might be required. Exception: For TLS1.3, <emphasis role="bold">tac_plus-ng</emphasis>will permit for PSK and certificate authentication on the same port by evaluating the initial ClientHello message.</para>
-            <para>PSK identity and key can be declared at device or realm level:</para>
+            <para>PSK identity and key can be declared at device or realm level. A PSK must have at least 128 bit (16 bytes), in every form of the key:</para>
             <screen xml:space="preserve">tls psk id = myid
-#tls psk key = clear demoDemo # plain text
-#tls psk key = 6 'FFM^eVF\gQS^ZeW`TYeaHeD^eKPMgXAAB' # type 6, requires master key
-#tls psk key = 7 2703130E0E725C555C # type 7
-#tls psk key = base64 'ZGVtb0RlbW9EZW1vCg==' # base64
-tls psk key = 0123456789abcdef # hex</screen>
+#tls psk key = clear demoDemoDemoDemo # plain text
+#tls psk key = 6 '_ifbOASUKMTdIGXHEXTBPDWF[`CeFOBY^GgMVcAbMQAAB' # type 6, here with "type6-key = demo"
+#tls psk key = 7 0202015604220A2C436A0C140A33170603 # type 7
+#tls psk key = base64 'ZGVtb0RlbW9EZW1vRGVtbw==' # base64
+tls psk key = 0123456789abcdef0123456789abcdef # hex</screen>
           </listitem>
           <listitem>
             <para><literal>tls psk key-exchange =</literal> ( <literal>dhe</literal> | <literal>auto</literal> | <literal>no-dhe</literal> )</para>
             <para>The TLS 1.3 PSK key exchange modes (RFC 8446, section 4.2.9) the realm accepts. <literal>dhe</literal>, the default, accepts only <literal>psk_dhe_ke</literal>: each session also runs an (EC)DHE exchange, so a PSK that leaks later doesn't decrypt recorded sessions. <literal>auto</literal> also accepts <literal>psk_ke</literal>, the PSK alone, for clients that offer nothing else. <literal>no-dhe</literal> accepts both and prefers <literal>psk_ke</literal> (OpenSSL 3.3 or later).</para>
-            <para><literal>tls psk dhe-supported-groups =</literal> <emphasis>string</emphasis></para>
+            <para>
+              <literal>tls psk dhe-supported-groups =</literal>
+              <emphasis>string</emphasis>
+            </para>
             <para>The groups for the (EC)DHE exchange of a PSK session, for example <literal>X25519:P-256</literal>. Not used with <literal>no-dhe</literal>.</para>
           </listitem>
           <listitem>
@@ -2171,6 +2218,13 @@ tls psk key = 0123456789abcdef # hex</screen>
               <emphasis>SNI</emphasis>
             </para>
             <para>This adds <emphasis>SNI</emphasis> to the server name list of the current realm. A TLS connection requesting <emphasis>SNI</emphasis> will automatically be mapped to that realm.</para>
+          </listitem>
+          <listitem>
+            <para>
+              <literal>tls min version =</literal>
+              <emphasis>version</emphasis>
+            </para>
+            <para>This sets the minimum TLS version, either <literal>TLSv1.3</literal> or <literal>TLSv1.2</literal>, for every TLS connection of the realm. Without it, the minimum depends on the <literal>aaa.protocol</literal> of the <literal>spawnd</literal> listener: <literal>TLSv1.2</literal> for <literal>radius.tls</literal> (RFC 6614), <literal>TLSv1.3</literal> for <literal>tacacs.tls</literal> (RFC 9887) and for a listener without <literal>aaa.protocol</literal>. A device with <literal>bug compatibility</literal> 128 gets <literal>TLSv1.2</literal> as well. DTLS is not affected.</para>
           </listitem>
         </itemizedlist>
         <para>Example:</para>
@@ -2194,7 +2248,7 @@ tls psk key = 0123456789abcdef # hex</screen>
     </section>
     <section>
       <title>Miscellaneous</title>
-      <para>In realm context:</para>
+      <para>In realm or host context:</para>
       <itemizedlist>
         <listitem>
           <para><literal>haproxy auto-detect =</literal> ( <literal>yes</literal> | <literal>no</literal> )</para>
@@ -2604,16 +2658,48 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
             </note>
             <note>
               <title>Password Encryption</title>
-              <para>If compiled with OpenSSL support Cisco Type-6 AES128 password encryption is available. Encrypted password strings can be copied from a IOS system or generated manually (for example with
-		  <ulink url="https://github.com/MarcJHuber/cisco6">type6</ulink>). Type-6 passwords used in host context require a <emphasis>type6-key</emphasis> definition for the master key in host or realm context,
-		  while <emphasis>type-6</emphasis> passwords in user or profile context use the master key from the realm context.</para>
+              <para>If compiled with OpenSSL support both TACNG-CRYPT and Cisco Type-6 AES128 password encryption are available.</para>
+              <para>TACNG-CRYPT follows a custom encryption algorithm and utilizes AES256-GCM. Encrypted secrets can be generated using the <literal>tacng_crypt</literal> program that builds with the distribution:</para>
+              <screen># tacng_crypt
+Usage: tacng_crypt [ -v &lt;n&gt; ] ( -e | -d ) [ &lt;masterkey&gt; [ &lt;secret&gt; ] ]
+
+Options:
+ -v &lt;n&gt;    sets the number of iterations PKCS5_PBKDF2_HMAC() will use when
+           encrypting. &lt;n&gt; can a number from 1 to for and defaults to 4.
+           n=1: 75000, n=2: 150000, n=3: 300000, n=4: 600000 iterations.
+           The output will reflect this number after the "$tacng$" prefix.
+
+ -e        encrypts
+
+ -d        decrypts
+
+ &lt;masterkey&gt; and &lt;secret&gt; can be set interactively or via the command line.
+# tacng_crypt -e demoMaster demoSecret
+$tacng$4$RfyIReI+p23NEHEgxijZwLz02qiflpgxxrKVClMxb2GTHTTu/H5xFwI059nM3v7GcACnGA/T
+# tacng_crypt -d demoMaster '$tacng$4$RfyIReI+p23NEHEgxijZwLz02qiflpgxxrKVClMxb2GTHTTu/H5xFwI059nM3v7GcACnGA/T'
+demoSecret
+</screen>
+              <para>Encrypted Type-6 password strings can be copied from a IOS system or generated manually (for example with
+		  <ulink url="https://github.com/MarcJHuber/cisco6">type6</ulink>).</para>
+              <para>Both TACNG-CRYPT and Type-6 passwords used in host context require a master key being set (<emphasis>tacng-key</emphasis>, or respectively <emphasis>type6-key</emphasis>).
+		  TACNG-CRYPT and Type-6 passwords in user or profile context use the master key from the realm context.</para>
               <screen xml:space="preserve">
-master key = demo
-# master key = "${SOME_ENVIRONMENT_VARIABLE}"
+type6-key = demo
+# type6-key = "${SOME_ENVIRONMENT_VARIABLE}"
 
 user ... {
     password login = 6 'SeIF^JbTBWUcRIhgP[FW\`L\AAB' # no need to escape characters, just copy here as-is
 }
+
+# or
+
+tacng-key = "${SOME_ENVIRONMENT_VARIABLE}"
+
+user ... {
+    password login = tacng '$tacng$4$RfyI...'
+}
+
+
 </screen>
             </note>
             <para>You can enable via TACACS+ by configuring on the
@@ -2677,7 +2763,10 @@ user ... {
           <listitem>
             <para><literal>permit if-authenticated =</literal> (
                 <literal>yes</literal> | <literal>no</literal> )</para>
-            <para><literal>permit if-authenticated profile =</literal> <emphasis>profile</emphasis></para>
+            <para>
+              <literal>permit if-authenticated profile =</literal>
+              <emphasis>profile</emphasis>
+            </para>
             <para>You can allow authorization for users unknown to the
                 daemon to succeed (e.g. when logging in locally while the
                 daemon is down or while initially configuring TACACS+ support
@@ -5335,8 +5424,8 @@ radius.dictionary cisco 9 {
       syntax using the <literal>-P</literal> flag to
       <literal>tac_plus</literal>; e.g:</para>
       <screen xml:space="preserve">tac_plus -P <emphasis>config-file</emphasis> </screen>
-      <para>will syntax check the configuration file and print any error
-      messages on the terminal.</para>
+      <para>will syntax check the configuration file, load the TLS files of
+      each realm, and print any error messages on the terminal.</para>
     </section>
     <section>
       <title>Trace Options</title>
@@ -5519,6 +5608,13 @@ radius.dictionary cisco 9 {
       </informaltable>
       <para>Some of those debugging options are not used and trigger no output
       at all.</para>
+      <note>
+        <para>The <literal>PARSE</literal> debug output shows each word of
+        the configuration. This output also shows the keys, the passwords
+        and the PIN of a PKCS#11 URI. <literal>ALL</literal> and
+        <literal>-d 1</literal> include <literal>PARSE</literal>. Do not
+        send this output to other persons.</para>
+      </note>
       <tip>
         <title>Debugging User Input</title>
         <para>The daemon will (starting with snapshot 202012051554) by default

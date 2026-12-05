@@ -189,6 +189,49 @@ class ReplyAttributes(DaemonTestCase):
             self.assertIs(r.message_authenticator, True, "Message-Authenticator missing or wrong")
 
 
+class ProfilePasswordCondition(DaemonTestCase):
+    """A "password" condition of the profile sees the password of a RADIUS PAP login.
+
+    check_access() erased the password after the local comparison, and
+    do_radius_login() evaluates the profile after check_access(): the
+    condition saw an empty password, and the permit did not match.
+    """
+
+    CONFIG = """
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = %s
+	}
+	user alice {
+		password login = clear alicepw
+		password pap = login
+	}
+	profile admin {
+		script {
+			if (password == alicepw) permit
+			deny
+		}
+	}
+	ruleset {
+		rule { script { profile = admin permit } }
+	}
+""" % (DICTIONARY, SECRET)
+    UDP = True
+
+    def test_password_condition_of_the_profile(self):
+        r = self.radius(SECRET, source=NAS).access_request("alice", "alicepw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", r)
+
+    def test_wrong_password_is_rejected(self):
+        r = self.radius(SECRET, source=NAS).access_request("alice", "wrong", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject", r)
+
+
+ACCT_START = [(radius.USER_NAME, b"alice"), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))]
+
+
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
 class MessageAuthenticator(DaemonTestCase):
     """Message-Authenticator (RFC 3579 3.2): checked in requests, always set in replies."""
@@ -234,6 +277,19 @@ class MessageAuthenticator(DaemonTestCase):
         r = self.radius(SECRET, tcp=True).access_request("alice", "alicepw", message_authenticator=True)
         self.assertEqual(r.code_name, "Access-Accept", r)
         self.assertIs(r.message_authenticator, True)
+
+    def test_accounting_request_with_a_message_authenticator(self):
+        """The Message-Authenticator of an Accounting-Request signs a zero Request Authenticator, as FreeRADIUS sends it."""
+        for tcp in (False, True):
+            with self.subTest(tcp=tcp):
+                r = self.radius(SECRET, tcp=tcp).accounting_request(ACCT_START, message_authenticator=True)
+                self.assertEqual(r.code_name, "Accounting-Response", r)
+                self.assertIs(r.message_authenticator, True)
+
+    def test_accounting_request_with_a_wrong_message_authenticator_gets_no_answer(self):
+        """The Request Authenticator is right, the Message-Authenticator is not."""
+        with self.assertRaises(TimeoutError):
+            self.radius(SECRET, timeout=2.0).accounting_request(ACCT_START, message_authenticator=bytes(range(16)))
 
 
 @unittest.skipUnless("openssl" in features(), "the Message-Authenticator needs a build with OpenSSL")
@@ -941,6 +997,28 @@ class ProtocolProbes:
     def assert_radius_refused(self, request, listener):
         with self.assertRaises((TimeoutError, ConnectionError)):
             request(listener)
+
+
+class RadiusTcpWithoutKey(DaemonTestCase):
+    """RADIUS/TCP from a device without "radius.key": tac_read() rejects the connection.
+
+    reject_conn() already calls cleanup(), and tac_read() called cleanup()
+    again on the freed context (24f3a24e).
+    """
+
+    CONFIG = POLICY + """
+	device tacacs-only-nas {
+		address = 127.0.0.7
+		key = tactest
+	}
+"""
+
+    def test_refused_and_the_worker_lives_on(self):
+        c = self.radius(SECRET, tcp=True, source="127.0.0.7", timeout=CLOSE_TIMEOUT)
+        with self.assertRaises(ConnectionError):    # closed, not only unanswered (TimeoutError)
+            c.access_request("alice", "alicepw", message_authenticator=True)
+        c = self.radius(SECRET, tcp=True, source=NAS, timeout=CLOSE_TIMEOUT)
+        self.assertEqual(c.access_request("alice", "alicepw", message_authenticator=True).code_name, "Access-Accept")
 
 
 class AaaProtocolAllowed(ProtocolProbes, DaemonTestCase):

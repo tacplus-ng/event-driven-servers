@@ -188,9 +188,10 @@ _features = {}
 
 
 def features():
-    """What the daemon binary was built with, from "tac_plus-ng -v": {"pcre2", "openssl", "ares"}.
+    """What the daemon binary was built with, from "tac_plus-ng -v": {"pcre2", "openssl", "openssl3", "ares"}.
 
     "openssl" also means MS-CHAP, TLS and the RADIUS Message-Authenticator;
+    "openssl3": OpenSSL 3 or later (providers and property queries);
     "ares" (c-ares) means the DNS code (WITH_DNS). "configure --minimum" leaves both out.
     """
     path = binary()
@@ -202,20 +203,24 @@ def features():
             found.add("pcre2")
         if "/OpenSSL" in out:
             found.add("openssl")
+            m = re.search(r"/OpenSSL (\d+)\.", out)
+            if m and int(m.group(1)) >= 3:
+                found.add("openssl3")
         if "/ARES" in out:
             found.add("ares")
         _features[path] = found
     return _features[path]
 
 
-def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng"):
+def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=()):
     """program -P path: (exit code, output); a negative code is the signal that killed the parser.
 
     Since #264 "-P" turns a parser killed by signal n into exit code 128 + n
     (mavis/spawnd_main.c), so a crashing configuration no longer hides behind
     exit code 0; map it back to the -n this returns for a signal.
+    options go before "-P", e.g. ("-d", "1", "-D") for the messages of ssl_init().
     """
-    p = subprocess.run([binary(program), "-P", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    p = subprocess.run([binary(program)] + list(options) + ["-P", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL, timeout=timeout, cwd=cwd, env=sanitizer_env())
     code = p.returncode
     out = p.stdout.decode("utf-8", "replace")

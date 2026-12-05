@@ -82,6 +82,7 @@ struct spawnd_data {
     struct spawnd_context **server_arr;
     int retry_delay;
     int bind_failures;
+    int config_read;		// a worker has read the configuration since the start or the reload
     int keepcnt;
     int keepidle;
     int keepintvl;

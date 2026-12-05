@@ -1,7 +1,8 @@
 all: root.crt
 
 clean:
-	@rm -rf *.key *.crt *.csr serial* index* *.srl *.pem *.p12
+	@rm -rf *.key *.crt *.csr serial* index* *.srl *.pem *.p12 softhsm2 openssl-pkcs11.cnf server-pkcs11.csr
+
 
 %.key:
 	openssl genpkey -quiet -algorithm RSA -out $@

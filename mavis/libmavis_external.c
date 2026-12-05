@@ -280,7 +280,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 		if (mysym.code == S_equal)
 		    sym_get(&mysym);
 		/* a type 6 value can end with a backslash, so read it without escape processing */
-		if (mavis_type6_decrypts(mysym.buf))
+		if (mavis_type6_or_tacng_decrypts(mysym.buf))
 		    sym->noescape = 1;
 		sym_get(sym);
 		if (sym->code == S_equal)

@@ -32,12 +32,13 @@ import collections
 import os
 import select
 import signal
+import subprocess
 import threading
 import time
 import unittest
 
 from tactest import LINUX, SOURCE, Closed, DaemonTestCase, Packet, ProtocolError, detect
-from tactest.daemon import alive, free_port, proc_stat
+from tactest.daemon import DaemonError, alive, free_port, proc_stat
 from tactest.tacacs import HEADER_LEN
 
 POLICY = """
@@ -75,6 +76,28 @@ class MayClose(DaemonTestCase):
         c = self.connect(source="127.0.0.3", single_connect=True)
         for _ in range(2):
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
+
+
+class NegatedAcl(DaemonTestCase):
+    """spawnd "permit not <network>": the first entry that matches decides, also for two negated entries.
+
+    parse_acl() did not step over "not" and took it as the address, so
+    the configuration did not parse. It also put a negated entry into the
+    network list of the entry before it, so an address had to be outside
+    of both networks.
+    """
+
+    SPAWND = "\tpermit not 127.0.0.2/31\n\tpermit not 127.0.0.3/32\n"
+    CONFIG = POLICY
+
+    def test_address_outside_both_networks_is_permitted(self):
+        self.assertEqual(self.connect().pap("alice", "alicepw").status_name, "PASS")
+
+    def test_address_in_the_first_network_only_is_permitted(self):
+        self.assertEqual(self.connect(source="127.0.0.2").pap("alice", "alicepw").status_name, "PASS")
+
+    def test_address_in_both_networks_is_refused(self):
+        self.assertTrue(self.connect(source="127.0.0.3").closed(timeout=3), "the daemon took the connection")
 
 
 class KeepOpen(DaemonTestCase):
@@ -387,6 +410,68 @@ class ReloadKeepsListeners(DaemonTestCase):
         self.settle(d)
 
 
+@unittest.skipUnless(LINUX, "the workers are found through /proc")
+class WorkerEndsAtTheUserLimit(DaemonTestCase):
+    """A worker that ends while spawnd has turned off its listeners at the user limit.
+
+    spawnd_accepted() stops reading the listeners when the last user slot
+    is taken ("overload = queue", the default). Only an SCM_DONE message of
+    a worker turned them on again. A worker that ended (a crash, an exit)
+    gave back its slots, but the listeners stayed off, so spawnd took no
+    new connection.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 1 }\n"
+
+    def test_new_connection_after_the_worker_ended(self):
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        held.close()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no new connection after the worker ended\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+
+    def test_new_connection_after_sigusr1(self):
+        """SIGUSR1 abandons the workers, so spawnd counts no users: it must take a new connection for a new worker."""
+        d = self.start_daemon(POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        os.kill(d.pid, signal.SIGUSR1)
+        deadline = time.monotonic() + 15
+        while True:     # spawnd sees the signal in periodics(), within 8 s
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        break
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, "no new connection after SIGUSR1\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+        held.close()
+
+    def test_retiring_worker_keeps_the_limit(self):
+        """A worker at its "retire limit" sends SCM_DYING and still serves its connection: spawnd must not take another one."""
+        d = self.start_daemon("\tretire limit = 1\n" + POLICY, spawnd=self.SPAWND, check=False)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        select.select([], [], [], 1.5)  # spawnd reads SCM_DYING
+        with self.assertRaises((OSError, Closed, ProtocolError)):
+            with d.connect(timeout=3.0) as c:
+                c.pap("alice", "alicepw")
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+
+
 @unittest.skipUnless(LINUX, "workers are found through /proc")
 class DyingWorker(DaemonTestCase):
     """A new connection when the only worker with room left was told it may die.
@@ -457,3 +542,85 @@ class DyingWorker(DaemonTestCase):
         d.baseline = detect.Baseline(d, since=d.baseline)
         for pid in d.workers():
             d.baseline.forget(pid)
+
+
+@unittest.skipUnless(LINUX, "the workers are found through /proc")
+class WorkerConfigurationError(DaemonTestCase):
+    """A worker that exits with EX_CONFIG (78) does not stop spawnd.
+
+    Each worker reads the configuration when it starts. An "address file"
+    that changed after the start and does not parse makes the new worker
+    exit with 78. spawnd then exited with 78 too, so the service stopped,
+    also after the file was fixed.
+    """
+
+    CONFIG = None
+
+    def login_within(self, d, seconds, message):
+        deadline = time.monotonic() + seconds
+        while True:     # a connection makes spawnd start a new worker
+            self.assertIsNone(d.proc.poll(), "the master exited:\n" + d.stderr_tail())
+            try:
+                with d.connect(timeout=2.0) as c:
+                    if c.pap("alice", "alicepw").status_name == "PASS":
+                        return
+            except (OSError, Closed, ProtocolError):
+                pass
+            self.assertLess(time.monotonic(), deadline, message + "\n" + d.stderr_tail())
+            select.select([], [], [], 0.1)
+
+    def write(self, path, text):
+        with open(path + ".new", "w") as f:
+            f.write(text)
+        os.replace(path + ".new", path)
+
+    def break_and_fix(self, d, path, bad, good):
+        """Write bad to path, end the workers, see the new workers fail, then write good: a new worker serves."""
+        self.login_within(d, 10, "no login before the change")
+        self.write(path, bad)
+        for pid in d.workers():
+            os.kill(pid, signal.SIGKILL)
+        failed = 0
+        deadline = time.monotonic() + 10
+        while failed < 2:       # the new workers read the file that does not parse
+            self.assertIsNone(d.proc.poll(), "the master exited:\n" + d.stderr_tail())
+            self.assertLess(time.monotonic(), deadline, "no failed login\n" + d.stderr_tail())
+            try:
+                with d.connect(timeout=2.0) as c:
+                    c.pap("alice", "alicepw")
+            except (OSError, Closed, ProtocolError):
+                failed += 1
+            select.select([], [], [], 0.5)
+        select.select([], [], [], 1.5)  # periodics() of spawnd sees the exit of the last worker
+        self.assertIsNone(d.proc.poll(), "the master exited:\n" + d.stderr_tail())
+        self.write(path, good)
+        self.login_within(d, 10, "no login after the file was fixed")
+
+    def test_worker_with_a_configuration_error_does_not_stop_the_service(self):
+        """parse_file() exits with EX_CONFIG and sends nothing to spawnd."""
+        addresses = self.scratch_file("addresses", "127.0.0.3\n")
+        d = self.start_daemon(POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t\tkey = filekey\n\t}\n' % addresses,
+                              check=False)
+        self.break_and_fix(d, addresses, "no-address\n", "127.0.0.3\n")
+
+    def test_configuration_error_at_the_start_stops_the_daemon(self):
+        """Before a worker has read the configuration, a configuration error still stops spawnd."""
+        addresses = self.scratch_file("bad-addresses", "no-address\n")
+        for name, body in (("syntax", POLICY + "\tno such directive\n"),
+                           ("address file", POLICY + '\tdevice filenas {\n\t\taddress file = "%s"\n\t}\n' % addresses)):
+            with self.subTest(error=name):
+                try:
+                    d = self.start_daemon(body, check=False)
+                except DaemonError as e:
+                    self.assertIn("exited with code 78", str(e))
+                    continue
+                try:    # start_daemon() can see the worker before it reads the configuration
+                    self.assertEqual(d.proc.wait(timeout=10), 78, d.stderr_tail())
+                except subprocess.TimeoutExpired:
+                    self.fail("the master did not exit\n" + d.stderr_tail())
+
+    def test_worker_with_a_syntax_error_does_not_stop_the_service(self):
+        """cfg_read_config() sends SCM_BAD_CFG to spawnd before it exits with EX_CONFIG."""
+        d = self.start_daemon(POLICY, check=False)
+        good = d.config_text()
+        self.break_and_fix(d, d.cfg, good.replace("ruleset {", "no such directive\n\truleset {", 1), good)
