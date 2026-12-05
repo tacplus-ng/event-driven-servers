@@ -298,6 +298,25 @@ static int same_vrf(struct spawnd_context *ctx, int fd)
     return -1;
 }
 
+// spawnd_accepted() binds the reply socket to the destination address of each datagram
+static void set_dgram_options(int fd, int family)
+{
+    int one = 1;
+#if defined(IP_PKTINFO)
+    setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
+#elif defined(IP_RECVDSTADDR)
+    setsockopt(fd, IPPROTO_IP, IP_RECVDSTADDR, &one, sizeof(one));
+#endif
+#if defined(IPV6_RECVPKTINFO)
+    if (family == AF_INET6)
+	setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
+#endif
+#if defined(SO_REUSEPORT) && !defined(__linux__)
+    // the BSDs bind the reply socket to this address and port only if both sockets have SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+}
+
 // Take over the inherited socket bound to the address of ctx, if any.
 static void adopt_listener(struct spawnd_context *ctx)
 {
@@ -317,6 +336,8 @@ static void adopt_listener(struct spawnd_context *ctx)
 		continue;
 	}
 #endif
+	if (type == SOCK_DGRAM)	// an older image can have made the socket without these options
+	    set_dgram_options(fd, sa.sa.sa_family);
 	fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) | FD_CLOEXEC);
 	inherited[i] = -1;
 	ctx->fn = fd;
@@ -335,17 +356,8 @@ void spawnd_bind_listener(struct spawnd_context *ctx, int cur)
 	io_sched_del(common_data.io, ctx, (void *) spawnd_bind_listener);
 
 	cur = su_socket(ctx->sa.sa.sa_family, ctx->socktype, ctx->protocol);
-#if defined(IP_PKTINFO) || defined(IPV6_PKTINFO)
-	if (ctx->socktype == SOCK_DGRAM) {
-	    int one = 1;
-#ifdef IP_PKTINFO
-	    setsockopt(cur, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
-#endif
-#ifdef IPV6_PKTINFO
-	    setsockopt(cur, IPPROTO_IP, IPV6_PKTINFO, &one, sizeof(one));
-#endif
-	}
-#endif
+	if (ctx->socktype == SOCK_DGRAM)
+	    set_dgram_options(cur, ctx->sa.sa.sa_family);
 	fcntl(cur, F_SETFD, fcntl(cur, F_GETFD, 0) | FD_CLOEXEC);
 
 	if (cur < 0) {

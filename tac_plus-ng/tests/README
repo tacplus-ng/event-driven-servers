@@ -10,7 +10,7 @@ that look at processes through /proc (dead workers, sockets a worker
 keeps open, MAVIS children left behind) are skipped, and so are the
 self-tests of those checks; run-tests uses gmake if there is one.
 On FreeBSD and OpenBSD, lo0 has only 127.0.0.1; as root,
-"sh tac_plus-ng/tests/loopback-aliases" adds the other loopback
+"sh tac_plus-ng/tests/loopback-aliases" adds the other local
 addresses that the tests bind. If one of them is missing, those tests
 are skipped.
 
@@ -19,6 +19,11 @@ Quick start on a fresh Ubuntu:
     sudo apt-get install build-essential perl libpcre2-dev libssl-dev \
         libcrypt-dev libldap-dev python3 openssl
     tac_plus-ng/tests/run-tests
+
+The RADIUS tests over IPv6 send from a second local IPv6 address,
+fd00:7ac::6, and skip without it. To run them, add it once (as root):
+
+    sudo sh tac_plus-ng/tests/loopback-aliases
 
 The openssl command makes the certificates of the TLS tests (in their
 scratch directories; none are kept in the tree) and is the TLS-PSK and the
