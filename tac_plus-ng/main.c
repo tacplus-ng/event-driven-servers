@@ -307,6 +307,7 @@ static void periodics(struct context *ctx, int cur __attribute__((unused)))
 
     expire_dynamic_users(config.default_realm);
     expire_dynamic_acls(config.default_realm);
+    expire_dynamic_endpoints(config.default_realm);
 
 #ifdef WITH_DNS
     expire_dns(config.default_realm);

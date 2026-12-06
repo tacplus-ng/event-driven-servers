@@ -658,6 +658,15 @@ int query_mavis_info(tac_session *session, void (*f)(tac_session *), enum pw_ix 
     return res;
 }
 
+int query_mavis_mab(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
+{
+    int res = !session->flag_mavis_info && !session->user;
+    session->flag_mavis_info = 1;
+    if (res)
+	mavis_lookup(session, f, AV_V_TACTYPE_MAB, pw_ix);
+    return res;
+}
+
 static int query_mavis_auth_pap(tac_session *session, void (*f)(tac_session *), enum pw_ix pw_ix)
 {
     int res = !session->flag_mavis_auth &&
@@ -2553,13 +2562,8 @@ static void do_radius_login(tac_session *session)
     }
 #endif
 
-    if (rd->type == S_unknown) {
-	int service_type = 0;
-	size_t service_type_len = sizeof(service_type);
-	if (!rad_get(rd->pak_in, session->mem, -1, RADIUS_A_SERVICE_TYPE, S_integer, &service_type, &service_type_len)
-	    && service_type == RADIUS_V_SERVICE_TYPE_AUTHORIZE_ONLY)
+    if ((rd->type == S_unknown) && (session->service_type == RADIUS_V_SERVICE_TYPE_AUTHORIZE_ONLY))
 	    rd->type = S_authorization;
-    }
 
     if (rd->type == S_pap)
 	info = "radius pap login";
@@ -2849,9 +2853,112 @@ static void do_radius_dacl(tac_session *session)
     rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
 }
 
+static enum token lookup_and_set_endpoint(tac_session *session)
+{
+    enum token res = S_unknown;
+    tac_host *h = session->ctx->host;
+    while (res != S_permit && res != S_deny && h) {
+	if (h->action) {
+	    res = tac_script_eval_r(session, h->action, S_host);
+	    switch (res) {
+	    case S_deny:
+		report(DEBAUTHC, "endpoint %s realm %s denied by ACL", session->nac_addr_ascii.txt, session->ctx->realm->name.txt);
+		report_auth(session, "session", hint_denied_by_acl, S_deny);
+		return S_deny;
+	    default:
+		break;
+	    }
+	}
+	h = h->parent;
+    }
+
+    report(DEBAUTHC, "looking for endpoint %s realm %s", session->nac_addr_ascii.txt, session->ctx->realm->name.txt);
+
+    session->user = lookup_endpoint(session);
+
+    if (session->user) {
+	session->debug |= session->user->debug;
+	if (session->profile)
+	    session->debug |= session->profile->debug;
+	res = S_permit;
+    }
+
+    report(DEBAUTHC, "endpoint lookup %s", (res == S_permit) ? "succeded" : "failed");
+    return res;
+}
+
+static int set_rad_endpoint(tac_session *session, char *info)
+{
+    if (S_deny == lookup_and_set_endpoint(session)) {
+	report_auth(session, info, hint_denied_by_acl, S_deny);
+	rad_send_authen_reply(session, RADIUS_CODE_ACCESS_REJECT, NULL);
+	return -1;
+    }
+    return 0;
+}
+
+static void do_radius_callcheck(tac_session *session)
+{
+    enum token res = S_deny;
+    enum hint_enum hint = hint_nosuchuser;
+    char *info = "radius call check";
+#define rd session->radius_data
+
+    if (set_rad_endpoint(session, info))
+	return;
+
+    char *resp = NULL;
+
+    if (query_mavis_mab(session, do_radius_callcheck, PW_LOGIN))
+	return;
+    if (refuse_rad_session(session, info, PW_LOGIN))
+	return;
+    if (session->user) {
+	session->mavisauth_res = S_permit;
+	res = check_access(session, NULL, NULL, &hint, &resp);
+	user_expiry_check(&res, session->user, &hint);
+    }
+
+    if (res == S_error) {
+	// Backend failure.
+	report_auth(session, info, hint, res);
+	rad_send_error(session, RADIUS_V_ERROR_CAUSE_RESOURCES_UNAVAILABLE);
+	return;
+    }
+
+    if (res == S_permit && session->profile) {
+	session->debug |= session->profile->debug;
+	res = author_eval_profile(session, session->profile, session->ctx->realm->script_profile_parent_first);
+
+	if (res != S_permit) {
+	    report(session, LOG_DEBUG, DEBUG_AUTHOR_FLAG, "user %s realm %s denied by ACL", session->username.txt, session->ctx->realm->name.txt);
+	    res = S_deny;
+	    resp = eval_log_format(session, session->ctx, NULL, li_denied_by_acl, io_now.tv_sec, NULL);
+	}
+    }
+
+    if (!resp)
+	resp = session->user_msg.txt;
+
+    report_auth(session, info, hint, res);
+
+    rad_send_authen_reply(session, RAD_SYM_TO_CODE(res), resp);
+}
+
 void rad_authen(tac_session *session)
 {
     if (rd->pak_in->code == RADIUS_CODE_ACCESS_REQUEST) {
+	if (session->service_type == RADIUS_V_SERVICE_TYPE_CALL_CHECK) {
+	    char *mac = mem_alloc(session->mem, 13);
+	    if (normalize_mac(session->nac_addr_ascii.txt, mac)) {
+		mem_free(session->mem, &session->nac_addr_ascii.txt);
+		str_set(&session->nac_addr_ascii, mac, 13);
+		do_radius_callcheck(session);
+		return;
+	    }
+	    cleanup_session(session, 0); // request is malformed, don't bother sending a reply
+	    return;
+	}
 	if (rad_check_dacl(session)) {
 	    do_radius_dacl(session);
 	    return;
