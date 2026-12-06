@@ -492,7 +492,8 @@ static str_t msgid_ ## A = { .txt = B, .len = sizeof(B) - 1 }
     }
 #endif
     if (ctx->mavis_pending) {
-	mavis_ctx *mcx = lookup_mcx(ctx->realm);
+	tac_session session = {.ctx = ctx };
+	mavis_ctx *mcx = lookup_mcx(&session);
 	if (mcx)
 	    mavis_cancel(mcx, ctx);
     }

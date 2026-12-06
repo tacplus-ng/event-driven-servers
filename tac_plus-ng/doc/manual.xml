@@ -2071,6 +2071,13 @@ mavis user filter = __internal__username_acl__ </screen>
             </para>
             <para>Authenticate users via MAVIS MFA. These directives work in user context, too. Also, you may use them in scripts (for authorizing shell access, for example.)</para>
           </listitem>
+          <listitem>
+            <para>
+              <literal>mavis backend acl =</literal>
+              <emphasis>acl</emphasis>
+            </para>
+            <para>A MAVIS backend configured at the current realm will be skipped unless the ACL specified returns <literal>permit</literal>.</para>
+          </listitem>
         </itemizedlist>
       </section>
       <section>

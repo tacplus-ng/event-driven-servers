@@ -138,7 +138,7 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 static void mavis_callback(tac_session *session)
 {
     av_ctx *avc = NULL;
-    int rc = mavis_recv(lookup_mcx(session->ctx->realm), &avc, session);
+    int rc = mavis_recv(lookup_mcx(session), &avc, session);
     mavis_switch(session, avc, rc);
 }
 
@@ -154,7 +154,7 @@ void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
 {
     tac_realm *r = session->ctx->realm;
-    mavis_ctx *mcx = lookup_mcx(r);
+    mavis_ctx *mcx = lookup_mcx(session);
 
     if (!mcx) {
 	f(session);
@@ -568,8 +568,9 @@ static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
 
 static void mavis_ctx_callback(struct context *ctx)
 {
+    tac_session session = {.ctx = ctx };
     av_ctx *avc = NULL;
-    int rc = mavis_recv(lookup_mcx(ctx->realm), &avc, ctx);
+    int rc = mavis_recv(lookup_mcx(&session), &avc, ctx);
     mavis_ctx_switch(ctx, avc, rc);
 }
 
@@ -587,7 +588,8 @@ void dump_hex(u_char *data, size_t data_len, char **buf)
 
 void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const char *const type)
 {
-    mavis_ctx *mcx = lookup_mcx(ctx->realm);
+    tac_session session = {.ctx = ctx };
+    mavis_ctx *mcx = lookup_mcx(&session);
     if (!mcx) {
 	f(ctx);
 	return;
@@ -595,7 +597,6 @@ void mavis_ctx_lookup(struct context *ctx, void (*f)(struct context *), const ch
     if (ctx->mavis_pending)
 	return;
 
-    tac_session session = {.ctx = ctx };
     report(&session, LOG_INFO_MAVIS, ~0, "looking for host %s in MAVIS backend", ctx->device_addr_ascii.txt);
 
     if (!ctx->mavis_data)
@@ -832,14 +833,14 @@ static void mavis_dacl_switch(tac_session *session, av_ctx *avc, int result)
 static void mavis_dacl_callback(tac_session *session)
 {
     av_ctx *avc = NULL;
-    int rc = mavis_recv(lookup_mcx(session->ctx->realm), &avc, session);
+    int rc = mavis_recv(lookup_mcx(session), &avc, session);
     mavis_dacl_switch(session, avc, rc);
 }
 
 void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const char *const type)
 {
     tac_realm *r = session->ctx->realm;
-    mavis_ctx *mcx = lookup_mcx(r);
+    mavis_ctx *mcx = lookup_mcx(session);
 
     if (!mcx) {
 	f(session);

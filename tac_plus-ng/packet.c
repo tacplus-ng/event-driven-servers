@@ -1421,7 +1421,7 @@ static tac_session *new_session(struct context *ctx, tac_pak_hdr *tac_hdr, rad_p
 void cleanup_session(tac_session *session, int may_clean_ctx)
 {
     struct context *ctx = session->ctx;
-    mavis_ctx *mcx = lookup_mcx(ctx->realm);
+    mavis_ctx *mcx = lookup_mcx(session);
 
 #ifdef WITH_DNS
     if (session->revmap_pending) {

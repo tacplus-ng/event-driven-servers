@@ -477,6 +477,7 @@ struct realm {
     char *backend_failure_file;
     struct tac_acl *mavis_user_acl;
     struct tac_acl *mavis_mfa_acl;
+    struct tac_acl *mavis_backend_acl;
     struct tac_acl *enable_user_acl;
     struct tac_acl *password_acl;
     time_t last_backend_failure;
@@ -939,7 +940,7 @@ void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enu
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);
 void mavis_ctx_lookup(struct context *, void (*)(struct context *), const char *const);
 tac_user *lookup_user(tac_session *);
-mavis_ctx *lookup_mcx(tac_realm *);
+mavis_ctx *lookup_mcx(tac_session *);
 tac_realm *lookup_realm(char *, tac_realm *);
 radixtree_t *lookup_hosttree(tac_realm *);
 tac_rewrite *lookup_rewrite(char *name, tac_realm *r);

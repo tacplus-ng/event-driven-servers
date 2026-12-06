@@ -2061,8 +2061,17 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		parse(sym, S_equal);
 		r->mavis_custom_attr[i] = parse_log_format(sym, NULL);
 		continue;
+	    case S_backend:
+		sym_get(sym);
+		parse(sym, S_acl);
+		parse(sym, S_equal);
+		r->mavis_backend_acl = tac_acl_lookup(sym->buf, r);
+		if (!r->mavis_backend_acl)
+		    parse_error(sym, "ACL '%s' not found", sym->buf);
+		sym_get(sym);
+		continue;
 	    default:
-		parse_error_expect(sym, S_module, S_path, S_cache, S_noauthcache, S_user, S_mfa, S_format, S_unknown);
+		parse_error_expect(sym, S_module, S_path, S_cache, S_noauthcache, S_user, S_mfa, S_backend, S_format, S_unknown);
 	    }
 	case S_enable:
 	    sym_get(sym);
@@ -6475,11 +6484,14 @@ static tac_group *lookup_group(char *name, tac_realm *r)
     return res;
 }
 
-mavis_ctx *lookup_mcx(tac_realm *r)
+mavis_ctx *lookup_mcx(tac_session *session)
 {
+    tac_realm *r = session->ctx->realm;
     for (; r; r = r->parent)
-	if (r->mcx)
-	    return r->mcx;
+	if (r->mcx) {
+	    if (!r->mavis_backend_acl || (S_permit == eval_tac_acl(session, r->mavis_backend_acl, S_user)))
+		return r->mcx;
+	}
     return NULL;
 }
 
