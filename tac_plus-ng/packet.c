@@ -1150,10 +1150,10 @@ static void rad_set_fields(tac_session *session)
 	}
     }
 
-    int service_type;
-    size_t service_type_len = sizeof(service_type);
-    if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_SERVICE_TYPE, S_integer, &service_type, &service_type_len))
-	rad_dict_get_val(-1, RADIUS_A_SERVICE_TYPE, service_type, &session->service.txt, &session->service.len);
+    session->service_type = -1;
+    size_t service_type_len = sizeof(session->service_type);
+    if (!rad_get(session->radius_data->pak_in, session->mem, -1, RADIUS_A_SERVICE_TYPE, S_integer, &session->service_type, &service_type_len))
+	rad_dict_get_val(-1, RADIUS_A_SERVICE_TYPE, session->service_type, &session->service.txt, &session->service.len);
 
     session->radius_data->device_addr = session->ctx->device_addr;
 

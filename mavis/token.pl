@@ -643,4 +643,5 @@ hex				S_hex
 base64				S_base64
 more				S_more
 reuse-port			S_reuse_port
+endpoint			S_endpoint
 #

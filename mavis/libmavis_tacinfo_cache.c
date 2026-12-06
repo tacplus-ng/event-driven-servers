@@ -39,6 +39,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 		int skip_recv_out;	\
 		int device_cache_timeout;	\
 		int dacl_cache_timeout;	\
+		int mab_cache_timeout;	\
 		uid_t uid;		\
 		gid_t gid;		\
 		uid_t euid;		\
@@ -118,6 +119,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
     DebugIn(DEBUG_MAVIS);
     mcx->device_cache_timeout = 60;
     mcx->dacl_cache_timeout = 60;
+    mcx->mab_cache_timeout = 60;
     mcx->hashbits =
 	(1ULL << AV_A_USER) | (1ULL << AV_A_IPADDR) | (1ULL << AV_A_REALM) | (1ULL << AV_A_SERVERIP) | (1ULL << AV_A_CERTSUBJ) | (1ULL << AV_A_CERTDATA);
 
@@ -152,6 +154,13 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    parse(sym, S_equal);
 	    mcx->dacl_cache_timeout = parse_int(sym);
 	    continue;
+	case S_endpoint:
+	    sym_get(sym);
+	    parse(sym, S_cache);
+	    parse(sym, S_timeout);
+	    parse(sym, S_equal);
+	    mcx->mab_cache_timeout = parse_int(sym);
+	    continue;
 	case S_hash:
 	    sym_get(sym);
 	    parse(sym, S_equal);
@@ -172,7 +181,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    mavis_module_parse_action(mcx, sym);
 	    continue;
 	default:
-	    parse_error_expect(sym, S_script, S_userid, S_groupid, S_directory, S_action, S_closebra, S_unknown);
+	    parse_error_expect(sym, S_script, S_userid, S_groupid, S_directory, S_action, S_closebra, S_dacl, S_endpoint, S_unknown);
 	}
     }
     DebugOut(DEBUG_MAVIS);
@@ -223,7 +232,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
     if (!t || strcmp(t, AV_V_TYPE_TACPLUS))
 	return MAVIS_DOWN;
     t = av_get(*ac, AV_A_TACTYPE);
-    if (!t || (strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL)))
+    if (!t || (strcmp(t, AV_V_TACTYPE_INFO) && strcmp(t, AV_V_TACTYPE_HOST) && strcmp(t, AV_V_TACTYPE_DACL) && strcmp(t, AV_V_TACTYPE_MAB)))
 	return MAVIS_DOWN;
 
     get_hash(mcx, *ac, mcx->hashfile + mcx->hashfile_offset + 3);
@@ -238,7 +247,8 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	struct stat st = { 0 };
 	fstat(fn, &st);
 	if ((!strcmp(t, AV_V_TACTYPE_HOST) && (st.st_mtime + mcx->device_cache_timeout < io_now.tv_sec))
-	    || (!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))) {
+	    || (!strcmp(t, AV_V_TACTYPE_DACL) && (st.st_mtime + mcx->dacl_cache_timeout < io_now.tv_sec))
+	    || (!strcmp(t, AV_V_TACTYPE_MAB) && (st.st_mtime + mcx->mab_cache_timeout < io_now.tv_sec))) {
 	    close(fn);
 	    DebugOut(DEBUG_MAVIS);
 	    return MAVIS_DOWN;

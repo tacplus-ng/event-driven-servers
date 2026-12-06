@@ -333,7 +333,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     // password changes are supported for ASCII login and CHPASS only
     if (result && !strcmp(result, AV_V_RESULT_OK) && av_get(avc, AV_A_PASSWORD_MUSTCHANGE) && !session->passwd_changeable) {
-	if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)) {
+	if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO) && strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB)) {
 	    tac_user *u = lookup_user(session);
 	    // expire the cached user: its cached password must not log in without the change
 	    if (u && u->dynamic)
@@ -345,7 +345,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
 
-	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MFA))
+	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MFA) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB))
 	    session->mavisauth_res = S_permit;
 
 	tac_user *u = lookup_user(session);
@@ -359,7 +359,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->authorized = 1;
 
 	    if (!u || (u->dynamic && (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)
-				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)))) {
+				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)
+				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB)))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1 };
 
 		if (!r->caching_period && session->user) {
@@ -368,8 +369,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		}
 
 		u = new_user(session->username.txt, S_mavis, r);
+		int is_mab =  !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB);
 		for (tac_realm * rf = r; rf; rf = rf->parent)
-		    if (rf->usertable) {
+		    if (is_mab ? rf->endpointtable : rf->usertable) {
 			rb_node_t *rbn = RB_search(rf->usertable, u);
 			if (rbn) {
 			    tac_user *uf = RB_payload(rbn, tac_user *);
@@ -378,7 +380,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 				report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
 				return;
 			    } else {
-				RB_delete(rf->usertable, rbn);
+				RB_delete(is_mab ? rf->endpointtable : rf->usertable, rbn);
 				break;
 			    }
 			}
@@ -424,11 +426,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 			}
 		    default:;
 		    }
-
+		rb_tree_t **t = is_mab ? &r->endpointtable : &r->usertable;
 		if (r->caching_period) {
-		    if (!r->usertable)
-			r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
-		    RB_insert(r->usertable, u);
+		    if (!*t)
+			*t = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+		    RB_insert(*t, u);
 		} else
 		    session->user_is_session_specific = 1;
 	    }
