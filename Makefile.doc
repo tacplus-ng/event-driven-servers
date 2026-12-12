@@ -28,6 +28,9 @@ MD_KEEP=$(C)/$(PROG).md
 
 all: doc
 
+# a recipe that fails leaves no output that a later make takes as up to date
+.DELETE_ON_ERROR:
+
 $(WORK):
 	@mkdir -p -m 0755 $@
 
@@ -45,8 +48,9 @@ $(R)/%-dark.svg: $(R)/%.svg
 	@sed -e 's/stroke: #000000;/stroke: #ffffff;/g' -e 's/fill: #000000;/fill: #ffffff;/g'< $^ > $@
 
 # reminder: run this with with xvfb ...
-$(R)/%.eps: $(D)/railroad/%.tcl
-	@wish $(BASE)/scripts/bubble-generator.tcl $^ $(@:.eps=.eps) $(@:.eps=.svg)
+# one run writes both files: make -j then waits for it before it uses the .svg
+$(R)/%.eps $(R)/%.svg: $(D)/railroad/%.tcl | $(R)
+	@wish $(BASE)/scripts/bubble-generator.tcl $< $(R)/$*.eps $(R)/$*.svg
 
 $(C)/moduleflowchart.svg: $(EXTRA_GRAPHICS)
 	@cp $^ $@
@@ -54,14 +58,13 @@ $(C)/moduleflowchart.svg: $(EXTRA_GRAPHICS)
 $(C)/%.svg: $(WORK)/%.svg
 	@cp $^ $@
 
+$(BUBBLES_SVG_KEEP): | $(IR)
+
 %.gif: %.png
 	@convert -trim +repage -transparent white -transparent-color white $^ $@
 
 %.png: %.eps
 	@gs -q -sDEVICE=png16m -sOutputFile=$@ -r96 -dBATCH -dNOPAUSE -dTextAlphaBits=4 -dGraphicsAlphaBits=4 -dDOINTERPOLATE $^ 2>/dev/null
-
-%.svg: $(D)/railroad/%.tcl
-	@wish $(BASE)/scripts/bubble-generator.tcl $^ $(@:.eps=.eps) $(@:.eps=.svg)
 
 $(TXT_KEEP): $(TXT_BUILD)
 	@cp $^ $@
@@ -78,7 +81,7 @@ $(HTML_KEEP): $(HTML_BUILD) $(BUBBLES_SVG) $(C)/moduleflowchart.svg
 $(TXT_BUILD): $(HTML_BUILD)
 	@lynx -force_html -dump -nolist -width=72 $^ > $@
 
-$(XML_BUILD): $(M)
+$(XML_BUILD): $(M) | $(WORK)
 	@sed 's!"http://www.oasis-open.org/docbook/xml/4.5/docbookx.dtd"!!' < $^ > $@
 
 $(TEX_BUILD): $(BUBBLES_EPS) $(XML_BUILD)
@@ -87,10 +90,10 @@ $(TEX_BUILD): $(BUBBLES_EPS) $(XML_BUILD)
 $(HTML_BUILD): $(XML_BUILD) $(BUBBLES_SVG)
 	-cd $(WORK) && jw -f docbook -b html -e no-significant -u $<
 
-$(MD_BUILD): $(M)
+$(MD_BUILD): $(M) | $(WORK)
 	-cd $(WORK) && $(BASE)/scripts/convert-to-md.pl $^ $@
 
-$(PDF_BUILD): $(M) $(BUBBLES_EPS)
+$(PDF_BUILD): $(M) $(BUBBLES_EPS) | $(WORK)
 	-cd $(WORK) && dblatex -I $(WORK) -o $@ $<
 
 clean:

@@ -9,13 +9,12 @@ PROG=ftpd
 
 ifeq ($(OSTYPE), sunos)
 	ifneq ($(wildcard /usr/lib/libsendfile.so*),)
-		CFLAGS	+= -DWITH_SENDFILE
+		DEF	+= -DWITH_SENDFILE
 		LIB	+= -lsendfile
 	endif
 endif
 
-LIB += $(LIB_MAVIS) $(LIBSCTP) $(LIBPROCTITLE) $(LIB_ZLIB) $(LIB_PCRE) $(LIB_SSL) $(LIB_CRYPTO) $(LIB_CRYPT) $(LIB_NET)
-INC += $(INC_ZLIB) $(INC_PCRE) $(INC_SSL) $(INC_CRYPTO) $(INC_LWRES) $(INC_SCTP)
+LIB += $(LIB_MAVIS) $(LIB_SSL) $(LIB_CRYPTO) $(LIBSCTP) $(LIBPROCTITLE) $(LIB_ZLIB) $(LIB_PCRE) $(LIB_CRYPT) $(LIB_NET)
 
 ifeq ($(WITH_PCRE), 1)
 	OBJ += pcre_rewrite.o
@@ -29,10 +28,7 @@ ifeq ($(WITH_SSL), 1)
 	OBJ += h_auth.o ssl_init.o ssl_verify.o h_pbsz.o h_prot.o h_ccc.o
 endif
 
-CFLAGS	+= $(DEFCRYPT)
-
 VPATH = $(BASE)/$(PROG):$(BASE)/misc
-CFLAGS += $(DEF) $(INC)
 
 all: $(PROG)$(EXEC_EXT) install_stage
 

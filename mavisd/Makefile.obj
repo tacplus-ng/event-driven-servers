@@ -8,7 +8,6 @@ include $(BASE)/Makefile.inc
 PROG=mavisd
 
 LIB	+= $(LIB_MAVIS) $(LIBPROCTITLE) $(LIB_NET)
-CFLAGS  += $(DEF) $(INC) $(INC_SSL) $(INC_CRYPTO)
 VPATH = $(BASE)/$(PROG)
 
 PROGS=$(PROG)
@@ -16,7 +15,7 @@ PROGS=$(PROG)
 all: $(PROG)$(EXEC_EXT) install_stage
 
 main.o: main.c headers.h $(BASE)/misc/version.h
-	$(CC) -c $(CFLAGS) $(CPPFLAGS) $< -o $@
+	$(CC) -c $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) $< -o $@
 
 OBJS+=main.o conf.o signals.o
 

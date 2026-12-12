@@ -54,10 +54,11 @@ include $(MF_OBJ)
 
 %:: %.pl
 
-CFLAGS := -I$(BASE)/build/$(OS)$(GITBRANCH_EXT)/mavis -I$(BASE)/build/$(OS)$(GITBRANCH_EXT) $(CFLAGS)
+# not in CFLAGS or CPPFLAGS: a value of these on the make command line replaces the makefile value
+BUILD_CPPFLAGS = -I$(BASE)/build/$(OS)$(GITBRANCH_EXT)/mavis -I$(BASE)/build/$(OS)$(GITBRANCH_EXT) $(DEF) $(INC)
 
 %.o: %.c $(BASE)/build/$(OS)$(GITBRANCH_EXT)/mavis/token.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) -c -o $@ $<
 
 %:: %.h
 

@@ -8,13 +8,12 @@ include $(BASE)/Makefile.inc
 PROG=spawnd
 
 LIB	+= $(LIB_MAVIS) $(LIB_NET)
-CFLAGS	+= $(DEF) $(INC_SSL) $(INC_CRYPTO) $(INC)
 VPATH	= $(BASE)/$(PROG)
 
 all: $(PROG)$(EXEC_EXT) install_stage
 
-main.o: main.c
-	$(CC) -c $(CFLAGS) $(CPPFLAGS) $< -o $@
+main.o: main.c $(BASE)/mavis/spawnd_headers.h
+	$(CC) -c $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) $< -o $@
 
 OBJ +=	main.o
 

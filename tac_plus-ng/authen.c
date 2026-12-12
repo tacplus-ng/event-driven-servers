@@ -1676,7 +1676,8 @@ static void do_enable_getuser(tac_session *session)
 #define MSCHAP_RAD_RESPONSE_LEN 50
 #define MSCHAP_NT_HASH_LEN 16
 
-static void mschap_desencrypt(u_char *in, u_char key[7], u_char out[8])
+/* 0: out is set. DES can be missing, e.g. without the OpenSSL 3 legacy provider. */
+static int mschap_desencrypt(u_char *in, u_char key[7], u_char out[8])
 {
     unsigned char key_par[8];
 
@@ -1703,24 +1704,25 @@ static void mschap_desencrypt(u_char *in, u_char key[7], u_char out[8])
     }
 
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    EVP_EncryptInit_ex(ctx, EVP_des_ecb(), NULL, key_par, NULL);
-    EVP_CIPHER_CTX_set_padding(ctx, 0);
-    int out_len = 8;
-    EVP_EncryptUpdate(ctx, out, &out_len, in, 8);
+    int out_len = 0;
     int tmp_len = 0;
-    EVP_EncryptFinal_ex(ctx, out + out_len, &tmp_len);
+    int ok = ctx && EVP_EncryptInit_ex(ctx, EVP_des_ecb(), NULL, key_par, NULL) == 1 && EVP_CIPHER_CTX_set_padding(ctx, 0) == 1
+	&& EVP_EncryptUpdate(ctx, out, &out_len, in, 8) == 1 && out_len == 8
+	&& EVP_EncryptFinal_ex(ctx, out + out_len, &tmp_len) == 1 && tmp_len == 0;
     EVP_CIPHER_CTX_free(ctx);
+    return ok ? 0 : -1;
 }
 
-static void mschap_chalresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], u_char nt_hash[MSCHAP_NT_HASH_LEN], u_char out[MSCHAP_NT_RESPONSE_LEN])
+static int mschap_chalresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], u_char nt_hash[MSCHAP_NT_HASH_LEN], u_char out[MSCHAP_NT_RESPONSE_LEN])
 {
     u_char hash_padded[21] = { 0 };
 
     memcpy(hash_padded, nt_hash, MSCHAP_NT_HASH_LEN);
 
-    mschap_desencrypt(chal, hash_padded, out);
-    mschap_desencrypt(chal, hash_padded + 7, out + 8);
-    mschap_desencrypt(chal, hash_padded + 14, out + 16);
+    if (mschap_desencrypt(chal, hash_padded, out) || mschap_desencrypt(chal, hash_padded + 7, out + 8)
+	|| mschap_desencrypt(chal, hash_padded + 14, out + 16))
+	return -1;
+    return 0;
 }
 
 static void mschap_nthash(char *password, u_char nt_hash[MSCHAP_NT_HASH_LEN])
@@ -1762,14 +1764,14 @@ static void mschap_lmhash(char *password, u_char *hash)
 }
 #endif
 
-static void mschapv1_ntresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], char *password, u_char resp[MSCHAP_NT_RESPONSE_LEN], u_char *nt_hash)
+static int mschapv1_ntresp(u_char chal[MSCHAPv1_CHALLENGE_LEN], char *password, u_char resp[MSCHAP_NT_RESPONSE_LEN], u_char *nt_hash)
 {
     u_char nt_hash_tmp[MSCHAP_NT_HASH_LEN];
     if (!nt_hash)
 	nt_hash = nt_hash_tmp;
 
     mschap_nthash(password, nt_hash);
-    mschap_chalresp(chal, nt_hash, resp);
+    return mschap_chalresp(chal, nt_hash, resp);
 }
 
 static void mschap_helper(tac_session *session, enum token *res, enum hint_enum *hint, char **resp, u_char *nt_hash, int *nt_hash_set)
@@ -1792,8 +1794,9 @@ static void mschap_helper(tac_session *session, enum token *res, enum hint_enum 
 	    }
 	} else if (session->user->passwd[PW_MSCHAP]->type == S_clear) {
 	    u_char nt_response[MSCHAP_NT_RESPONSE_LEN];
-	    mschapv1_ntresp(session->mschap.challenge, session->user->passwd[PW_MSCHAP]->value, nt_response, nt_hash);
-	    if (!memcmp(nt_response, session->mschap.nt_response, MSCHAP_NT_RESPONSE_LEN)) {
+	    if (mschapv1_ntresp(session->mschap.challenge, session->user->passwd[PW_MSCHAP]->value, nt_response, nt_hash))
+		report(session, LOG_ERR, ~0, "DES failed: no MS-CHAP response to compare (is the OpenSSL legacy provider available?)");
+	    else if (!memcmp(nt_response, session->mschap.nt_response, MSCHAP_NT_RESPONSE_LEN)) {
 		*res = S_permit;
 		if (nt_hash_set)
 		    *nt_hash_set = 1;

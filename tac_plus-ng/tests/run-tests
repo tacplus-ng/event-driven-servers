@@ -36,9 +36,7 @@
 #
 # Environment:
 #   TACTEST_PREFIX     test an existing installation instead of building one
-#   TACTEST_CC         compiler with flags, e.g. "clang -fsanitize=address".
-#                      configure keeps only the compiler name, so the flags
-#                      are passed again as "make CC=..."
+#   TACTEST_CC         compiler with flags, e.g. "clang -fsanitize=address"
 #   TACTEST_CONFIGURE  extra configure arguments, e.g. "--debug --minimum"
 #   TACTEST_WORKDIR    scratch directories (default build/tests-work); left
 #                      behind for the tests that failed
@@ -66,27 +64,14 @@ if [ -z "$TACTEST_PREFIX" ]; then
 	cd "$TOP"
 	BUILD=$($MAKE -s --no-print-directory print-builddir)
 	TACTEST_PREFIX=$TOP/$BUILD/tests-prefix
-	# configure cleans the build only when Makefile.inc changes, and the
-	# flags of "make CC=..." don't go there: a build with other flags must
-	# not reuse the objects of the previous one
+	# configure cleans the build when the compiler or a flag changes; test_radmavis.py reads this file
 	STAMP=$BUILD/tests-build-flags
 	FLAGS="CC=${CC-} TACTEST_CC=${TACTEST_CC-} TACTEST_CONFIGURE=${TACTEST_CONFIGURE-}"
-	if [ -d "$BUILD" ] && [ "$(cat "$STAMP" 2>/dev/null)" != "$FLAGS" ]; then
-		echo "run-tests: build flags changed, cleaning $BUILD"
-		$MAKE clean
-	fi
 	# no -j: the Makefiles don't declare the dependencies a parallel build needs
-	if [ -n "$TACTEST_CC" ]; then
-		# shellcheck disable=SC2086
-		./configure --prefix="$TACTEST_PREFIX" --with-cc="$TACTEST_CC" $TACTEST_CONFIGURE tac_plus-ng tactester tac_plus
-		$MAKE CC="$TACTEST_CC"
-		$MAKE install CC="$TACTEST_CC"
-	else
-		# shellcheck disable=SC2086
-		./configure --prefix="$TACTEST_PREFIX" $TACTEST_CONFIGURE tac_plus-ng tactester tac_plus
-		$MAKE
-		$MAKE install
-	fi
+	# shellcheck disable=SC2086
+	./configure --prefix="$TACTEST_PREFIX" ${TACTEST_CC:+"--with-cc=$TACTEST_CC"} $TACTEST_CONFIGURE tac_plus-ng tactester tac_plus
+	$MAKE
+	$MAKE install
 	echo "$FLAGS" > "$STAMP"
 	echo "run-tests: build and install took $(( $(now) - START )) s"
 else

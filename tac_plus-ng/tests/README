@@ -121,10 +121,8 @@ To test an existing installation, or a build of another tree:
 
     TACTEST_PREFIX=/usr/local tac_plus-ng/tests/run-tests
 
-To build with AddressSanitizer and UndefinedBehaviorSanitizer (configure
-keeps only the compiler name, so run-tests passes the flags again to
-make; llvm puts llvm-symbolizer, for the stack traces in the reports,
-on PATH):
+To build with AddressSanitizer and UndefinedBehaviorSanitizer (llvm
+puts llvm-symbolizer, for the stack traces in the reports, on PATH):
 
     sudo apt-get install clang llvm
     TACTEST_CC="clang -g -fsanitize=address,undefined \

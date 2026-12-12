@@ -7,17 +7,13 @@ include $(BASE)/Makefile.inc
 
 PROG	= mavis
 
-CFLAGS	+= $(DEFCRYPT)
-
 LIB_MAVIS_LIB += $(LIB_SSL) $(LIB_PCRE) $(LIB_EXECINFO) $(LIB_CURL) $(LIB_DNS) $(LIB_TLS)
-INC += $(INC_PCRE) $(INC_EXECINFO) $(INC_SSL) $(INC_CRYPTO) $(INC_EXECINFO) $(INC_CURL) $(INC_ARES) $(INC_TLS) $(INC_LDAP) $(INC_RADCLI) $(INC_FREERADIUS_CLIENT)
 
 VPATH = $(BASE)/mavis:$(BASE)/misc
-CFLAGS += $(DEF) $(INC)
 
 ################################################################################
 
-%$(SHLIB_EXT): CFLAGS += $(CFLAGS_PIC)
+%$(SHLIB_EXT): override CFLAGS += $(CFLAGS_PIC)
 
 LIBVER_MAJOR = 0
 LIBVER_MINOR = 1
@@ -42,13 +38,13 @@ WITH_RADMAVIS=0
 ifeq ($(WITH_FREERADIUS_CLIENT),1)
 	LIB_RADCLI=
 	WITH_RADMAVIS=1
-	CFLAGS += -DWITH_FREERADIUS_CLIENT
+	DEF += -DWITH_FREERADIUS_CLIENT
 endif
 
 ifeq ($(WITH_RADCLI),1)
 	LIB_FREERADIUS_CLIENT=
 	WITH_RADMAVIS=1
-	CFLAGS += -DWITH_RADCLI
+	DEF += -DWITH_RADCLI
 endif
 
 ifeq ($(WITH_RADMAVIS),1)
@@ -68,7 +64,7 @@ ifeq ($(WITH_LDAP),1)
 endif
 
 ifeq ($(WITH_EXECINFO),1)
-	CFLAGS += -DHAVE_EXECINFO_H
+	DEF += -DHAVE_EXECINFO_H
 endif
 
 MAVIS_LIBNAMES += remote system groups anonftp asciiftp limit
@@ -98,14 +94,10 @@ ldapmavis-mt$(EXEC_EXT): ldapmavis-mt.o $(MAVIS_LIB)
 radmavis$(EXEC_EXT): radmavis.o $(MAVIS_LIB)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_MAVIS) $(LIB) $(LIB_FREERADIUS_CLIENT) $(LIB_RADCLI) $(LIB_NET)
 
-pammavis.o: CFLAGS += $(INC_PAM)
-
 pammavis.o: $(BASE)/misc/version.h
 
 pammavis$(EXEC_EXT): pammavis.o $(MAVIS_LIB)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIB_MAVIS) $(LIB) $(LIB_PAM) $(LIB_NET)
-
-pammavis-mt.o: CFLAGS += $(INC_PAM)
 
 pammavis-mt.o: $(BASE)/misc/version.h
 
@@ -115,7 +107,7 @@ pammavis-mt$(EXEC_EXT): pammavis-mt.o $(MAVIS_LIB)
 spawnd_main.o: $(BASE)/misc/version.h
 
 token.o: $(BASE)/build/$(OS)$(GITBRANCH_EXT)/mavis/token.c $(BASE)/build/$(OS)$(GITBRANCH_EXT)/mavis/token.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(BUILD_CPPFLAGS) $(CFLAGS_PIE) $(CFLAGS) -c -o $@ $<
 
 LIBMAVISOBJS	+= libmavis.o log.o debug.o blowfish.o radix.o
 LIBMAVISOBJS	+= net.o scm.o groups.o rbtree.o crc32.o tokenize.o base64.o
@@ -135,7 +127,9 @@ endif
 
 $(LIBMAVISOBJS): mavis.h
 
-mavis_parse.o: CFLAGS += -DMAVIS_DIR="\"$(LIBARCHDIR_DEST)/mavis\""
+mavis_parse.o set_proctitle.o spawnd_accepted.o spawnd_conf.o spawnd_main.o spawnd_scm_spawn.o spawnd_signals.o: spawnd_headers.h
+
+mavis_parse.o: DEF += -DMAVIS_DIR="\"$(LIBARCHDIR_DEST)/mavis\""
 mavis_parse.o: $(BASE)/tac_plus-ng/tacng_crypt.h
 
 ifeq ($(OSTYPE), darwin)
@@ -234,8 +228,6 @@ libmavis_log.o: libmavis_log.c mavis_glue.c $(MAVIS_LIB)
 
 libmavis_log.so: libmavis_log.o $(MAVIS_LIB)
 	$(LD_SHARED) -o $@ $^ $(LD_SHARED_APPEND)
-
-libmavis_pam.o: CFLAGS += $(INC_PAM)
 
 libmavis_pam.o: libmavis_pam.c mavis_glue.c
 

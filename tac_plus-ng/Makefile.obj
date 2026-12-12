@@ -10,7 +10,6 @@ TNGC=tacng_crypt
 
 LIB	+= $(LIB_MAVIS) $(LIB_SSL) $(LIB_CRYPTO) $(LIB_CRYPT) $(LIB_NET) $(LIB_PCRE) $(LIB_TLS)
 
-CFLAGS	+= $(DEF) $(INC) $(INC_SSL) $(INC_CRYPTO) $(INC_PCRE)
 VPATH	= $(BASE)/$(PROG):$(BASE)/misc
 
 ifeq ($(WITH_SSL), 1)
@@ -24,10 +23,14 @@ all: $(ALL)
 OBJ = acct.o authen.o author.o buffer.o config.o config_radius.o dump.o main.o mavis.o
 OBJ += packet.o report.o utils.o context.o udp-spoof.o
 
+# sha1v() of authen.c
+ifeq ($(WITH_CRYPTO), 1)
+	OBJ += mysha1.o
+endif
+
 ifeq ($(WITH_SSL), 1)
 	OBJ += type6.o
 	OBJ += eap.o
-	OBJ += mysha1.o
 	OBJ += tacng_crypt.o
 
 config.o tacng_crypt.o tacng_crypt_main.o: tacng_crypt.h

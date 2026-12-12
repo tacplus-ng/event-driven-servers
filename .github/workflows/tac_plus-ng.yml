@@ -237,6 +237,45 @@ jobs:
           path: build/tests-work
           if-no-files-found: ignore
 
+  ubuntu-freeradius-client:
+    # radmavis and radmavis-mt with freeradius-client: the other jobs build them with radcli, and their
+    # FreeradiusClient tests skip. Ubuntu 24.04 has no freeradius-client library package (freeradius-utils
+    # holds only the FreeRADIUS server tools), so the job builds it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # the freeradius-client master branch, and the SHA-256 of its GitHub archive
+      FREERADIUS_CLIENT_COMMIT: a82f7bf548750e4937fbb833372cf65577ea0c6b
+      FREERADIUS_CLIENT_SHA256: 6da6a727974f351a46ffa1846d427f350b0fe5f43a363ac2b27a4c065e41662e
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $UBUNTU_PACKAGES
+      # TACTEST_CONFIGURE for both run-tests steps: test_radmavis.py compares it with the settings of the build
+      # (with --with-freeradius-client-include, configure does not look for radcli)
+      - run: |
+          echo "FREERADIUS_CLIENT_PREFIX=$RUNNER_TEMP/freeradius-client" >> "$GITHUB_ENV"
+          echo "TACTEST_CONFIGURE=--with-freeradius-client-include=$RUNNER_TEMP/freeradius-client/include --with-freeradius-client-lib=$RUNNER_TEMP/freeradius-client/lib" >> "$GITHUB_ENV"
+      - working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo freeradius-client.tar.gz "https://github.com/FreeRADIUS/freeradius-client/archive/$FREERADIUS_CLIENT_COMMIT.tar.gz"
+          echo "$FREERADIUS_CLIENT_SHA256  freeradius-client.tar.gz" | sha256sum -c
+          tar -xzf freeradius-client.tar.gz
+          cd "freeradius-client-$FREERADIUS_CLIENT_COMMIT"
+          ./configure --prefix="$FREERADIUS_CLIENT_PREFIX"
+          make -j"$(nproc)"
+          make install
+      - run: tac_plus-ng/tests/run-tests --build-only
+      # the FreeradiusClient tests skip if a backend is built with radcli
+      - run: |
+          for b in radmavis radmavis-mt; do build/*/tests-prefix/sbin/$b 2>&1 | grep "^Version: .*/freeradius-client$" || exit 1; done
+      - run: TACTEST_PREFIX=$(echo "$PWD"/build/*/tests-prefix) tac_plus-ng/tests/run-tests -k test_radmavis
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-work-ubuntu-freeradius-client
+          path: build/tests-work
+          if-no-files-found: ignore
+
   ubuntu-clang-asan:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -245,8 +284,6 @@ jobs:
       TACTEST_REQUIRE_VRF: 1
       # test_pammavis.py fails instead of skipping without a mount namespace
       TACTEST_REQUIRE_PAM: 1
-      # configure keeps only "clang" of --with-cc, run-tests passes the flags
-      # again as "make CC=...".
       # sanitizer-ignorelist.txt: known findings that only the compiler can
       #   leave out, each with its reason; the path must be absolute.
       # UBSan stays recoverable so that tests/ubsan.supp can suppress single

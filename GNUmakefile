@@ -40,13 +40,13 @@ install: misc/version.h install_doc
 	@for D in $(DIRS) ; do [ ! -d $$D ] || $(MAKE) -r -C $$D BASE=$(BASE) install || exit 1; done
 
 $(INSTALLROOT)$(DOCDIR_DEST)/railroad: $(BASE)/doc/railroad build_doc
-	@mkdir -p -m 0755 $@; for D in $(DIRS) ; do mkdir -p -m 0755 $@/$$D ; $(INSTALL) -m 0644 $</$$D/* $@/$$D ; done
+	@mkdir -p -m 0755 $@; for D in $(DIRS) ; do [ ! -d $</$$D ] || { mkdir -p -m 0755 $@/$$D && $(INSTALL) -m 0644 $</$$D/* $@/$$D ; } || exit 1; done
 
 build_doc: $(BASE)/doc/images
 	for D in $(DIRS) ; do [ ! -d $$D/doc ] || xvfb-run $(MAKE) -r -C $$D/doc -f $(BASE)/Makefile.doc PROG=$$D BASE=$(BASE) || exit 1; done
 
 $(INSTALLROOT)$(DOCDIR_DEST): $(BASE)/doc build_doc $(INSTALLROOT)$(DOCDIR_DEST)/railroad
-	@test -f $</mavis.html && mkdir -p -m 0755 $@ && $(INSTALL) -m 0644 $</*.* $@ ; exit 0
+	@if [ -f $</mavis.html ]; then mkdir -p -m 0755 $@ && $(INSTALL) -m 0644 $</*.* $@ ; fi
 
 ifeq ($(WITH_DOC),1)
 install_doc: build_doc $(INSTALLROOT)$(DOCDIR_DEST) $(INSTALLROOT)$(DOCDIR_DEST)/railroad
@@ -74,13 +74,13 @@ print-builddir:
 	@echo build/$(OS)$(GITBRANCH_EXT)
 
 clean:
-	@-rm -rf build/$(OS)$(GITBRANCH_EXT) */Makefile */*/Makefile
+	@-rm -rf build/$(OS)$(GITBRANCH_EXT) spawnd/perl/Makefile
 
 distclean: clean
 	@rm -rf *~ */*~ */*/*~ build ; mkdir -m 0755 build
 
 tidy:
-	@-rm -rf build */Makefile */*/Makefile *~ */*~ */*/*~
+	@-rm -rf build spawnd/perl/Makefile *~ */*~ */*/*~
  
 
 

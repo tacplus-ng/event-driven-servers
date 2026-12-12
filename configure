@@ -136,7 +136,7 @@ $COMMENT{"ipc"} =
 ";
 
 $COMMENT{"crypto"} =
-"Use the \"crypto\" option for certain libcrypto support, e.g. DES or SHA1. The ssl option implies this one.
+"Use the \"crypto\" option for certain libcrypto support, e.g. DES or SHA1. The ssl option implies this one, with the same directories.
 ";
 
 $COMMENT{"ssl"} =
@@ -271,6 +271,15 @@ while ($#ARGV > -1) {
 	}
 
 	shift @ARGV;
+}
+
+# configure does not choose between --without-X and an option that enables X
+foreach my $without (sort grep { /^--without-[^-]+$/ } keys %A) {
+	(my $with = $without) =~ s/^--without-/--with-/;
+	foreach my $o (grep { $_ eq $with ? defined $A{$_} : exists $A{$_} } ($with, "$with-include", "$with-lib")) {
+		print STDERR "$without and $o: use only one of them.\n";
+		exit(-1);
+	}
 }
 
 my $a;
@@ -412,6 +421,13 @@ foreach $a (@options) {
 	}
 }
 
+# libcrypto comes with libssl: without a crypto option, use the directories of the ssl option
+if (exists $A{"--with-ssl-lib"} && !defined $A{"--with-crypto"}) {
+	$A{"--with-crypto"} = 1;
+	$A{"--with-crypto-lib"} = $A{"--with-ssl-lib"};
+	$A{"--with-crypto-include"} = $A{"--with-ssl-include"};
+}
+
 foreach $a (@options) {
 	if (exists $A{"--with-$a"} && defined $A{"--with-$a"} && $A{"--with-$a"} != 0) {
 		$A{"--with-$a-lib"} = "/usr/lib" unless exists $A{"--with-$a-lib"};
@@ -495,11 +511,9 @@ $DEFS{"OS"} = "$sysname-$release-$machine";
 $DEFS{'DEF'} .= " -DGITBRANCH=" . '"\\"' . $GITBRANCH . '\\""' . " -DOSTYPE=$DEFS{'OSTYPE'} -DOSLEVEL=$DEFS{'OSLEVEL'} -DOS=" . '"\\"' . $DEFS{'OS'} . '\\""';
 
 if ($cctest =~ /clang/) {
-	$DEFS{"CC"} = "clang";
 	$DEFS{"CC_GCC"} = 1;
 	$DEFS{"CC_CLANG"} = 1;
 } elsif ($cctest =~ /gcc/) {
-	$DEFS{"CC"} = "gcc";
 	$DEFS{"CC_GCC"} = 1;
 } elsif ($cctest =~ /Sunc C/) {
 	$DEFS{"CC_SUN"} = 1;
@@ -523,6 +537,11 @@ if (defined $DEFS{"CC_GCC"}) {
 	# -z is for ELF linkers, some linkers refuse it
 	$DEFS{"LDFLAGS"} = "-Wl,-z,relro,-z,now" if links("int main(void) { return 0; }\n", "-Wl,-z,relro,-z,now");
 	$DEFS{"LD_SHARED"} = "$DEFS{'CC'} -shared $DEFS{'LDFLAGS'}";
+	# programs only: LD_SHARED has no -pie, and CFLAGS_PIC comes after CFLAGS_PIE
+	if (links("int main(void) { return 0; }\n", "-fPIE -pie -Werror")) {
+		$DEFS{"CFLAGS_PIE"} = "-fPIE";
+		$DEFS{"LDFLAGS"} = join(" ", grep { $_ ne "" } $DEFS{"LDFLAGS"}, "-pie");
+	}
 
 	$DEFS{"CFLAGS"} .= " -Werror -Wno-deprecated-declarations -Wno-unused-result" if exists $DEFS{'DEBUG'} || exists $DEFS{'GGDB'};
 }
@@ -537,6 +556,10 @@ if (defined $DEFS{"CC_SUN"}) {
 
 $DEFS{"SHLIB_PRE"} = "lib";
 $DEFS{"SHLIB_EXT"} = ".so";
+
+# $ORIGIN/../lib only for the default layout; else only the absolute rpath of LIBARCHDIR_DEST
+my $ORIGIN_RPATH = $LIBARCHDIR_DEST eq "$DEFS{'DEST'}/lib" && $DEFS{"BINDIR_DEST"} eq "$DEFS{'DEST'}/bin"
+	&& $DEFS{"SBINDIR_DEST"} eq "$DEFS{'DEST'}/sbin";
 
 if ($sysname eq "darwin") {
 	$DEFS{"LD_SHARED"} = "$DEFS{'CC'} -dynamiclib";
@@ -566,7 +589,7 @@ if ($sysname eq "sunos") {
 	}
 
 	$DEFS{"DEF"} .= " -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64";
-	$DEFS{"LIB_MAVIS"} = "$DEFS{'LDOPT_R'}\$\$ORIGIN/../lib";
+	$DEFS{"LIB_MAVIS"} = "'$DEFS{'LDOPT_R'}\$\$ORIGIN/../lib'" if $ORIGIN_RPATH;
 
 	foreach my $install ("/usr/bin/ginstall", "/usr/ucb/install", "/usr/bin/install") {
 		$DEFS{"INSTALL"} = $install if -x $install;
@@ -576,7 +599,8 @@ if ($sysname eq "sunos") {
 
 if ($sysname eq "linux") {
 	$DEFS{"DEF"} .= " -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64";
-	$DEFS{"LIB_MAVIS"} = "$DEFS{'LDOPT_R'}\$\$ORIGIN/../lib$DEFS{'LIBARCH'}"
+	# make gives $ORIGIN to the shell: the single quotes keep it for the linker
+	$DEFS{"LIB_MAVIS"} = "'$DEFS{'LDOPT_R'}\$\$ORIGIN/../lib'" if $ORIGIN_RPATH;
 }
 
 if (exists $DEFS{"DEBUG"}) {
@@ -614,6 +638,44 @@ if ($? == 0) {
 		push @INC_SEARCH_DIRS, $1;
 	}
 	$DEFS{'# INC_SEARCH_DIRS'} = join(':', @INC_SEARCH_DIRS);
+}
+
+# a directory name without blanks, repeated slashes and the slash at the end
+sub normdir($) {
+	my $d = $_[0];
+	$d =~ s/^\s+|\s+$//g;
+	$d =~ s/\/+/\//g;
+	$d =~ s/(?<=.)\/$//;
+	return $d;
+}
+
+# the compiler searches these directories without -I, the linker and the runtime loader these without -L and rpath
+my %SYSDIR = ("-I" => { "/usr/include" => 1 },
+	"-L" => { map { $_ => 1 } ("/usr/lib", map { "/usr/lib/$_" } grep { $_ ne "" } ($gcc_multiarch, "$machine-linux-gnu")) });
+{
+	# a directory of CPATH is no default: a later make can run without it; the heading is English only in the C locale
+	local @ENV{qw(CPATH C_INCLUDE_PATH LC_ALL)};
+	delete @ENV{qw(CPATH C_INCLUDE_PATH)};
+	$ENV{LC_ALL} = "C";
+	my $angle = 0;
+	foreach my $sd (split(/\n/m, `$DEFS{'CC'} -E -Wp,-v - </dev/null 2>&1`)) {
+		# only the directories for #include <...>, not the -iquote ones
+		$angle = 1 if $sd =~ /^#include <\.\.\.> search starts here:/;
+		last if $sd =~ /^End of search list\./;
+		$SYSDIR{"-I"}{normdir($1)} = 1 if $angle && $sd =~ /^ (\/.*)$/;
+	}
+}
+
+sub sysdir($$) {
+	my ($flag, $d) = @_;
+	return exists $SYSDIR{$flag}{normdir($d)};
+}
+
+# the directories of "DIR -FLAGDIR2 ..." (pkg-config can give more than one), without the system directories
+sub dirs($$) {
+	my ($flag, $d) = @_;
+	$d =~ s/^\s+|\s+$//g;
+	return grep { !sysdir($flag, $_) } split(/\s+$flag/, $d);
 }
 
 sub check_for($$$$$) {
@@ -677,9 +739,16 @@ sub check_for($$$$$) {
 		}
 	}
 	if (exists $DEFS{"WITH_$PKG"} && $DEFS{"WITH_$PKG"} == 1) {
-		$DEFS{"INC_$PKG"} = "-I" . $DEFS{"INCDIR_$PKG"} if exists $DEFS{"INCDIR_$PKG"};
+		if (exists $DEFS{"INCDIR_$PKG"}) {
+			# INC has the include directories of all packages, so each compile line gets them
+			foreach my $i (dirs("-I", $DEFS{"INCDIR_$PKG"})) {
+				$DEFS{"INC"} .= " -I$i" unless " $DEFS{'INC'} " =~ / \Q-I$i\E /;
+			}
+		}
 		$DEFS{"LIB_$PKG"} = "";
-		$DEFS{"LIB_$PKG"} .= "-L" . $DEFS{"LIBDIR_$PKG"} . " " . $DEFS{'LDOPT_R'} . $DEFS{"LIBDIR_$PKG"} . " " if exists $DEFS{"LIBDIR_$PKG"};
+		if (exists $DEFS{"LIBDIR_$PKG"}) {
+			$DEFS{"LIB_$PKG"} .= "-L$_ $DEFS{'LDOPT_R'}$_ " foreach dirs("-L", $DEFS{"LIBDIR_$PKG"});
+		}
 		$DEFS{"LIB_$PKG"} .= "-l$lib" if defined $lib;
 		$DEFS{'DEF'} .= " -DWITH_$PKG";
 		$DEFS{'DEF'} .= " $defs" if defined $defs;;
@@ -692,14 +761,14 @@ sub check_for($$$$$) {
 
 delete $DEFS{"WITH_TLS"} if exists $DEFS{"WITH_SSL"} && exists $DEFS{"WITH_TLS"} &&  $DEFS{"WITH_SSL"} == 1 && $DEFS{"WITH_TLS"} == 1;
 
-check_for("ARES", "libcares", "ares.h", "cares", "-DWITH_DNS");
-$DEFS{"LIB_DNS"} = $DEFS{"LIB_ARES"} if exists $DEFS{"LIB_ARES"};
-$DEFS{"WITH_DNS"} = 1 if exists $DEFS{"LIB_DNS"};
+# SSL first: its include directory comes first in INC
 check_for("SSL", "openssl", "openssl/ssl.h", "ssl", undef) if !exists $DEFS{"WITH_TLS"} || $DEFS{"WITH_TLS"} == 0;
 $DEFS{"LIB_SSL"} .= " -lcrypto" if exists $DEFS{"LIB_SSL"} && exists $DEFS{"WITH_CRYPTO"} && $DEFS{"WITH_CRYPTO"} == 0;
 check_for("CRYPTO", "openssl", "openssl/ssl.h", "crypto", undef);
+check_for("ARES", "libcares", "ares.h", "cares", "-DWITH_DNS");
+$DEFS{"LIB_DNS"} = $DEFS{"LIB_ARES"} if exists $DEFS{"LIB_ARES"};
+$DEFS{"WITH_DNS"} = 1 if exists $DEFS{"LIB_DNS"};
 check_for("PCRE2", "libpcre2-8", "pcre2.h", "pcre2-8", "-DPCRE2_CODE_UNIT_WIDTH=8");
-$DEFS{"INC_PCRE"} = $DEFS{"INC_PCRE2"} if exists $DEFS{"INC_PCRE2"};
 $DEFS{"LIB_PCRE"} = $DEFS{"LIB_PCRE2"} if exists $DEFS{"LIB_PCRE2"};
 check_for("RADCLI", "radcli", "radcli/radcli.h", "radcli", undef) if !exists $DEFS{"WITH_FREERADIUS_CLIENT"} || $DEFS{"WITH_FREERADIUS_CLIENT"} == 0;
 check_for("FREERADIUS_CLIENT", "freeradius", "freeradius-client.h", "freeradius-client", undef) if !exists $DEFS{"WITH_RADCLI"} || $DEFS{"WITH_RADCLI"} == 0;
@@ -729,7 +798,7 @@ my $ldap_requested = exists $DEFS{"WITH_LDAP"} && $DEFS{"WITH_LDAP"};
 check_for("LDAP", "ldap", "ldap.h", "ldap", undef);
 # ldapmavis-mt calls ldap_connect(), new in OpenLDAP 2.5
 if (exists $FOUND{"LIB-LDAP"} && !links("#include <ldap.h>\nint main(void) { int (*f)(LDAP *) = ldap_connect; return f(0); }\n",
-		join(" ", grep { defined } $DEFS{"INC_LDAP"}, $DEFS{"LIB_LDAP"}))) {
+		"$DEFS{'INC'} $DEFS{'LIB_LDAP'}")) {
 	die "ldapmavis-mt needs OpenLDAP 2.5 or later (ldap_connect)\n" if $ldap_requested;
 	delete $FOUND{"LIB-LDAP"};
 	$DEFS{"WITH_LDAP"} = 0;
