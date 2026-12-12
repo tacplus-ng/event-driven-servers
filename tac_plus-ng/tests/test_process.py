@@ -31,6 +31,7 @@
 import collections
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -524,6 +525,47 @@ class WorkerEndsAtTheUserLimit(DaemonTestCase):
             with d.connect(timeout=3.0) as c:
                 c.pap("alice", "alicepw")
         self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+
+
+@unittest.skipUnless(LINUX and shutil.which("ss"), "the backlog of a listener from ss (Linux)")
+class OverloadBacklog(DaemonTestCase):
+    """At the user limit, spawnd sets "overload backlog" on each listener, in each overload mode.
+
+    The normal backlog came back only for "overload = queue". With "overload = close",
+    the listener kept the small backlog after the limit.
+    """
+
+    CONFIG = None
+    SPAWND = "\tspawn { instances min = 1 instances max = 1 users min = 1 users max = 1 }\n"
+
+    def backlog(self, d):
+        out = subprocess.run(["ss", "-ltnH", "sport = :%d" % d.ports["small"]], stdout=subprocess.PIPE,
+                             check=True).stdout.split()
+        return int(out[2]) if out else None
+
+    def check_backlog_after_the_limit(self, overload):
+        d = self.start_daemon(POLICY, spawnd="\toverload = %s\n" % overload + self.SPAWND,
+                              listen={"small": "overload backlog = 8"})
+        normal = self.backlog(d)     # Linux takes at most net.core.somaxconn
+        if normal <= 8:
+            self.skipTest("backlog %d: not above the overload backlog of 8" % normal)
+        held = self.connect(daemon=d)
+        self.assertEqual(held.pap("alice", "alicepw").status_name, "PASS")
+        deadline = time.monotonic() + 5
+        while self.backlog(d) != 8 and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(self.backlog(d), 8, "the backlog at the user limit")
+        held.close()
+        deadline = time.monotonic() + 5
+        while self.backlog(d) != normal and time.monotonic() < deadline:
+            select.select([], [], [], 0.05)
+        self.assertEqual(self.backlog(d), normal, "the backlog after the user limit")
+
+    def test_overload_close(self):
+        self.check_backlog_after_the_limit("close")
+
+    def test_overload_queue(self):
+        self.check_backlog_after_the_limit("queue")
 
 
 @unittest.skipUnless(LINUX, "workers are found through /proc")
