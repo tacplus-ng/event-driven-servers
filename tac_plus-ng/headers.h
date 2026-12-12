@@ -335,6 +335,8 @@ typedef struct {
 	BISTATE(passwd_oneshot);
 	BISTATE(fallback_only);
 	BISTATE(rewritten_only);
+	BISTATE(is_endpoint);
+	BISTATE(merged_with_mactable);
     } __attribute__((__packed__));
     av_ctx *avc;
     struct tac_profile *profile;
@@ -410,6 +412,7 @@ typedef struct {
 } tac_rewrite;
 
 struct tac_aggregate;
+struct tac_aggregate_endpoint;
 
 struct realm {
     TAC_NAME_ATTRIBUTES;
@@ -421,6 +424,8 @@ struct realm {
     rb_tree_t *rad_accesslog;
     rb_tree_t *rad_acctlog;
     rb_tree_t *usertable;
+    rb_tree_t *endpointtable;
+    rb_tree_t *mactable;
     rb_tree_t *aliastable;
     rb_tree_t *profiletable;
     rb_tree_t *acltable;
@@ -446,6 +451,7 @@ struct realm {
 	TRISTATE(chalresp_noecho);	/* enable local echo for response */
 	TRISTATE(chpass);	/* enable password change dialogue */
 	TRISTATE(mavis_userdb);	/* use MAVIS for user authentication, too */
+	TRISTATE(mavis_endpointdb);	/* use MAVIS for MAB authentication, too */
 	TRISTATE(mavis_noauthcache);	/* don't do backend password caching */
 	TRISTATE(mavis_pap);
 	TRISTATE(mavis_login);
@@ -469,6 +475,7 @@ struct realm {
 	BISTATE(use_tls_psk);
 	BISTATE(visited);
 	BISTATE(skip_parent_script);
+	BISTATE(do_callcheck);
 #ifdef WITH_SSL
 	TRISTATE(tls_accept_expired);
 	TRISTATE(tls_autodetect);
@@ -533,6 +540,7 @@ struct realm {
     radixtree_t *dns_tree_ptr[3];	// 0: static, 1-2: dynamic
     struct tac_aggregate *aggregate_dev;
     struct tac_aggregate *aggregate_net;
+    struct tac_aggregate_endpoint *aggregate_endpoint;
 };
 
 struct tac_session;
@@ -676,6 +684,7 @@ struct tac_session {
     char *ssh_key_id;
     struct ssh_key *ssh_key;
     int session_id;
+    uint32_t service_type;
     time_t session_timeout;
     struct author_data *author_data;
     struct authen_data *authen_data;
@@ -731,6 +740,7 @@ struct tac_session {
 	BISTATE(want_mfa);
 	BISTATE(eval_prompt_only);
 	BISTATE(flag_rule_prompt);
+	BISTATE(is_callcheck);
     } __attribute__((__packed__));
     enum token mavisauth_res;
     u_int authfail_delay;
@@ -1008,6 +1018,7 @@ void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enu
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);
 void mavis_ctx_lookup(struct context *, void (*)(struct context *), const char *const);
 tac_user *lookup_user(tac_session *);
+tac_user *lookup_endpoint(tac_session *);
 mavis_ctx *lookup_mcx(tac_session *);
 tac_realm *lookup_realm(char *, tac_realm *);
 radixtree_t *lookup_hosttree(tac_realm *);
@@ -1041,6 +1052,7 @@ int rad_attr_add_dacl(tac_session * session, struct rad_dacl *dacl, uint32_t * i
 int query_mavis_info(tac_session *, void (*)(tac_session *), enum pw_ix);
 void expire_dynamic_users(tac_realm *);
 void expire_dynamic_acls(tac_realm *);
+void expire_dynamic_endpoints(tac_realm *);
 void drop_mcx(tac_realm *);
 void init_mcx(tac_realm *);
 void complete_host(tac_host *);
@@ -1092,6 +1104,7 @@ extern int die_when_idle;
 char *check_client_bug_invalid_remote_address(tac_session *);
 
 int check_aggregate(tac_realm * r, struct in6_addr *, enum token);
+int normalize_mac(char *, size_t, char *);
 
 #endif				/* __HEADERS_H_ */
 /*

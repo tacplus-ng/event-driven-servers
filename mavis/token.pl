@@ -643,6 +643,7 @@ hex				S_hex
 base64				S_base64
 more				S_more
 reuse-port			S_reuse_port
+endpoint			S_endpoint
 #
 # EAP (RFC 5216 EAP-TLS) configuration
 eap			S_eap

@@ -85,6 +85,30 @@ EOT
 		$result = MAVIS_FINAL;
 		goto bye;
 	}
+	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_MAB) {
+		# return a VLAN assignment
+# XXX Add your MAB lookup code here.
+		$V[AV_A_TACPROFILE] = <<EOT
+{
+	tag = cust001,ro # this will be evaluated in the profile, the endpoint is just handled like a user
+
+	profile {
+		script {
+			#if (device.tag != user.tag)
+			#	deny
+			set radius[Tunnel-Type] = VLAN
+			set radius[Tunnel-Medium-Type] = IEEE-802
+			set radius[Tunnel-Private-Group-ID] = "1234"
+			permit
+		}
+	}
+}
+EOT
+		;
+		$V[AV_A_RESULT] = AV_V_RESULT_OK;
+		$result = MAVIS_FINAL;
+		goto bye;
+	}
 	if ($V[AV_A_TACTYPE] eq AV_V_TACTYPE_DACL) {
 		# return a downloadble acl
 # XXX Add your DACL lookup code here.

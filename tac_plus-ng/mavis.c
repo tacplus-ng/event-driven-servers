@@ -79,13 +79,14 @@ static void mavis_uncache_user(tac_session *session)
 {
     tac_user user = {.name = session->username };
     for (tac_realm * r = session->ctx->realm; r; r = r->parent) {
-	rb_node_t *rbn = r->usertable ? RB_search(r->usertable, &user) : NULL;
+	rb_tree_t *usertable = session->is_callcheck ? r->endpointtable : r->usertable;
+	rb_node_t *rbn = usertable ? RB_search(usertable, &user) : NULL;
 	tac_user *u = rbn ? RB_payload(rbn, tac_user *) : NULL;
 	if (!u || !u->dynamic)
 	    continue;
 	// lookup_user() takes a MAVIS user from the session realm only
 	if (r == session->ctx->realm && !session->user_is_session_specific) {
-	    RB_delete_but_keep_data(r->usertable, rbn);
+	    RB_delete_but_keep_data(usertable, rbn);
 	    // in no user table now: the release at the session end frees it
 	    u->dropped = 1;
 	    session->user = u;
@@ -186,13 +187,24 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     tac_realm *r = session->ctx->realm;
 
-    for (; r; r = r->parent) {
-	if ((r->mavis_userdb == TRISTATE_NO) && !session->user) {
-	    f(session);
-	    return;
+    if (session->is_callcheck) {
+	for (; r; r = r->parent) {
+	    if ((r->mavis_endpointdb != TRISTATE_YES) && !session->user) {
+		f(session);
+		return;
+	    }
+	    if (r->mcx == mcx)
+		break;
+	    }
+    } else {
+	for (; r; r = r->parent) {
+	    if ((r->mavis_userdb != TRISTATE_YES) && !session->user) {
+		f(session);
+		return;
+	    }
+	    if (r->mcx == mcx)
+		break;
 	}
-	if (r->mcx == mcx)
-	    break;
     }
 
     if (!r) {
@@ -353,6 +365,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 {
     char *t, *result = NULL;
     tac_realm *r = session->ctx->realm;
+    rb_tree_t **usertable = session->is_callcheck ? &r->endpointtable : &r->usertable;
 
     session->mavisauth_res = S_unknown;
 
@@ -368,7 +381,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     // password changes are supported for ASCII login and CHPASS only
     if (result && !strcmp(result, AV_V_RESULT_OK) && av_get(avc, AV_A_PASSWORD_MUSTCHANGE) && !session->passwd_changeable) {
-	if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)) {
+	if (strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO) && strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB)) {
 	    tac_user *u = lookup_user(session);
 	    // expire the cached user: its cached password must not log in without the change
 	    if (u && u->dynamic)
@@ -380,44 +393,52 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
 
-	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MFA))
+	if (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MFA) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB))
 	    session->mavisauth_res = S_permit;
 
 	// a session-specific user of a realm with a cache period is the cached user of this session only
-	tac_user *u = (session->user_is_session_specific && session->user && session->user->realm->caching_period)
-	    ? session->user : lookup_user(session);
+	tac_user *u;
+	if (session->user_is_session_specific && session->user && session->user->realm->caching_period)
+	    u = session->user;
+	else
+	    u = session->is_callcheck ? lookup_endpoint(session) : lookup_user(session);
 
 	if (u)
 	    r = u->realm;
 
-	if ((r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic)) {
+	if ((!session->is_callcheck && (r->mavis_userdb == TRISTATE_YES) && (!u || u->dynamic))
+	 || (session->is_callcheck && (r->mavis_endpointdb == TRISTATE_YES) && !u)) {
 	    char *verdict = av_get(avc, AV_A_VERDICT);
 	    if (verdict && !session->ctx->realm->caching_period && !strcmp(verdict, AV_V_BOOL_TRUE))
 		session->authorized = 1;
 
 	    if (!u || (u->dynamic && (!strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_AUTH) || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_CHPW)
-				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)))) {
+				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_INFO)
+				      || !strcmp(session->mavis_data->mavistype, AV_V_TACTYPE_MAB)))) {
 		struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
 
 		// mavis_switch() keeps only a session-specific user, it stays held until the end of the session
 		session->user = NULL;
 
 		u = new_user(session->username.txt, S_mavis, r);
-		if (r->usertable) {
-		    rb_node_t *rbn = RB_search(r->usertable, u);
+
+		if (*usertable) {
+		    rb_node_t *rbn = RB_search(*usertable, u);
 		    if (rbn) {
-		        tac_user *uf = RB_payload(rbn, tac_user *);
+			tac_user *uf = RB_payload(rbn, tac_user *);
 			if (uf->fallback_only) {
 			    free_user(u);
 			    report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
 			    return;
 			} else {
-			    RB_delete(r->usertable, rbn);
+			    RB_delete(*usertable, rbn);
 			}
 		    }
 		}
 
 		u->dynamic = io_now.tv_sec + r->caching_period;
+
+		u->is_endpoint = session->is_callcheck;
 
 		// the groups last: an answer that fails in another attribute adds no group to the realm
 		if (parse_user_profile_multi(avc, &sym, u, S_ssh_key, AV_A_SSHKEY) ||
@@ -460,9 +481,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    }
 
 		if (r->caching_period && !info_mustchange) {
-		    if (!r->usertable)
-			r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
-		    RB_insert(r->usertable, u);
+		    if (!*usertable)
+			*usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+		    RB_insert(*usertable, u);
 		    u->dropped = 0;
 		    session->user_is_session_specific = 0;
 		} else
@@ -547,10 +568,11 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 	    }
 	}
 	r->last_backend_failure = io_now.tv_sec;
-	for (; r && session->mavisauth_res; r = r->parent)
-	    if (r->usertable) {
-		tac_user u = {.name = session->username };
-		rb_node_t *rbn = RB_search(r->usertable, &u);
+	if (!session->is_callcheck) {
+	    for (; r && session->mavisauth_res; r = r->parent)
+		if (r->usertable) {
+		    tac_user u = {.name = session->username };
+		    rb_node_t *rbn = RB_search(r->usertable, &u);
 		if (rbn) {
 		    tac_user *uf = RB_payload(rbn, tac_user *);
 		    if (uf->fallback_only) {
@@ -560,6 +582,7 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		    }
 		}
 	    }
+	}
     } else if (result && !strcmp(result, AV_V_RESULT_FAIL)) {
 	session->mavisauth_res = S_deny;
     }

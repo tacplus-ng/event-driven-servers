@@ -5448,7 +5448,7 @@ mavis module external {
   </section>
   <section>
     <title>RADIUS</title>
-    <para><emphasis role="bold">tac_plus-ng</emphasis> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting and Downloadable ACLs are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <emphasis>TACACS+</emphasis> and <emphasis>RADIUS</emphasis></para>
+    <para><emphasis role="bold">tac_plus-ng</emphasis> comes with RADIUS support: PAP/CHAP/MSCHAPv1/MSCHAPv2 authentications, accounting, Downloadable ACLs and Call-Check (MAB/MAC Authentication Bypass) are supported. This should be sufficient for handling administrative access, and it obviously provides a common configuration for both <emphasis>TACACS+</emphasis> and <emphasis>RADIUS</emphasis></para>
     <para>If you don't care about <emphasis>RADIUS</emphasis>: That functionality will not be available unless a <emphasis>RADIUS dictionary</emphasis> (see below) is configured, and TLS/DTLS/Message-Signing absolutely requires building with <emphasis>OpenSSL</emphasis> support.</para>
     <para>Also, you can selectively disable the protocols you want to be supported on a per-realm basis:</para>
     <screen xml:space="preserve">   aaa.protocol.allowed = tacacs,tacacs.tcp,tacacs.tls,radius,radius.udp,radius.tls,radius.dtls
@@ -5492,6 +5492,54 @@ mavis module external {
       <para>The device will see the  <literal>demoacl</literal> portion as something like <literal>#ACSACL#demoacl-00bc614e</literal>, where the suffix is, in hexadecimal, either the manually set version number (<literal>version = 12345678</literal>, that is 0x00bc614e) or the first 4 bytes of the ACL MD5 checksum. The version is always printed as 8 hex digits, never in decimal.</para>
       <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
+    </section>
+    <section>
+      <title>RADIUS Call-Check</title>
+      <para>There are two ways to configure endpoint MAC addresses, either explicit by creating a <literal>endpoint</literal> configuration (similar to a user) or implicit by adding the MAC addresses to a group object. Examples:</para>
+      <screen xml:space="preserve">    endpoint 11:22:33:44:55:66 {
+        profile {
+            script {
+                set radius[Tunnel-Type] = VLAN
+                set radius[Tunnel-Medium-Type] = IEEE-802
+                set radius[Tunnel-Private-Group-ID] = "1234"
+                permit
+            }
+        }
+    }
+
+    profile sample-endpoint-profile {
+        script {
+            # This example uses tag "0":
+            set radius[Tunnel-Type:0] = VLAN
+            set radius[Tunnel-Medium-Type:0] = IEEE-802
+            set radius[Tunnel-Private-Group-ID:0] = "1234"
+            permit
+        }
+    }
+
+    group sample-endpoint-identity-group {
+        endpoint = 11-22-33-44-55-66,22:33:44:55:66:77,aabb:CCDD:eeff
+	# or, read from file:
+	# endpoint file = /my/endpoints/file
+	# endpoint file = /my/endpoints/*
+    }
+    ruleset {
+        rule {
+            script {
+                if (group == sample-endpoint-identity-group) {
+                    profile = sample-endpoint-profile
+                    permit
+                }
+            }
+        }
+    }</screen>
+      <para>Any string that contains exactly 12 hex characters will be accepted as a valid MAC address.</para>
+      <para>Other endpoint related configuration options:</para>
+      <screen xml:space="preserve">    endpoint backend = mavis # or local, for no MAVIS, which is the default</screen>
+      <para>Keywords accepted inside an <literal>endpoint</literal> block, mostly for testing: <literal>member</literal>, <literal>valid</literal>, <literal>debug</literal>, <literal>tag</literal>, <literal>profile</literal>, <literal>net</literal>, <literal>time</literal>. These keywords are handled similiar to the ones in <literal>user</literal> context.</para>
+      <para>MAC addresses can also be aggregated:</para>
+      <screen xml:space="preserve">    aggregate endpoint = 00:68:EB:00:00:00/FF:FF:FF:00:00:00</screen>
+      <para>at realm level will map <literal>device</literal> related MAB lookups in that range to <literal>00:68:EB:00:00:00</literal>.</para>
     </section>
     <section>
       <title>RADIUS Dictionary</title>

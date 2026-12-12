@@ -1561,7 +1561,7 @@ static void eap_tls_request(tac_session *session, struct eap_session *es,
     int reassembled = 0;
     u_char *buf = NULL;
     size_t len = 0;
-    int ret, err;
+    int ret, err = SSL_ERROR_NONE;
 
     /* After an alert, RFC 5216 2.1.3 answers the peer's response with
        EAP-Failure. Restart-on-ClientHello is not implemented. */
