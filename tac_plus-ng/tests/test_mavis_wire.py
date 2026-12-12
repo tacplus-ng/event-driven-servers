@@ -16,7 +16,8 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from tactest import LINUX, DaemonTestCase, Syslog, needs_loopback_net, needs_syslog, prefix, syslog_outside
+from tactest import (LINUX, DaemonTestCase, Syslog, detect, needs_loopback_net, needs_syslog, prefix,
+                     syslog_outside, tacacs)
 from tactest.daemon import sanitizer_env, sanitizers
 from test_mavis import BACKEND, PERMIT
 
@@ -683,6 +684,175 @@ class BackendStderr(DaemonTestCase):
             return
         (first, second), log = self.partial(9000)
         self.assertEqual(log, [(first, "[truncated] " + "p" * 8191), (second, "next child")])
+# a child of the external module that exits at the first byte of a request, after the test created argv[2]
+THROTTLED_BACKEND = r"""
+import os, sys, time
+with open(sys.argv[1], "a") as f:
+    f.write("x")
+os.read(0, 1)
+while not os.path.exists(sys.argv[2]):
+    time.sleep(0.01)
+time.sleep(0.1)
+"""
+
+# a child of the external module that answers its first request and exits at the first byte of the next one
+ONE_ANSWER_BACKEND = r"""
+import os, sys
+with open(sys.argv[1], "a") as f:
+    f.write("x")
+buf = b""
+while not (buf == b"=\n" or buf.endswith(b"\n=\n")):
+    part = os.read(0, 4096)
+    if not part:
+        sys.exit(0)
+    buf += part
+av = dict(line.split(b" ", 1) for line in buf.split(b"\n")[:-2] if line)
+av[b"6"] = b"ACK"
+os.write(1, b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+os.read(0, 1)
+"""
+
+
+class ExternalThrottled(DaemonTestCase):
+    """external answers a request with a backend error while it cannot start a child; it does not keep it.
+
+    One child at most, and each child exits at the first byte of a request, so the module starts new children
+    until 30 early exits in 30 seconds throttle the respawn.
+    """
+
+    CONFIG = None
+    ERROR = ("ERROR", "Authentication backend failure.")
+    RESPAWN_LIMIT = 30
+
+    def start(self, script=THROTTLED_BACKEND):
+        backend = self.scratch_file("backend.py", script)
+        self.starts = self.scratch_file("starts", "")
+        self.requests = self.scratch_file("requests.log", "")
+        self.release = os.path.join(os.path.dirname(backend), "release")
+        self.d = self.start_daemon(f"""
+	mavis module = tee {{ path in = "{self.requests}" }}
+	mavis module = external {{
+		childs min = 1
+		childs max = 1
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{self.starts}" "{self.release}"
+	}}
+""" + BACKEND + PERMIT)
+        self.addCleanup(self.release_children)
+
+    def release_children(self):
+        open(self.release, "w").close()
+
+    def forget_children(self):
+        """The children of the backend exit on purpose."""
+        self.d.baseline.forget_mavis_children()
+
+    def login(self, name):
+        with self.d.connect(timeout=20) as c:
+            r = c.pap(name, "pw")
+            return r.status_name, r.server_msg
+
+    def started(self):
+        """The number of children the module started."""
+        with open(self.starts) as f:
+            return len(f.read())
+
+    def wait_requests(self, *users):
+        """Wait until the requests of these users reached the module."""
+        deadline = time.monotonic() + 10
+        while True:
+            with open(self.requests, "rb") as f:
+                seen = [line[2:].decode() for line in f.read().splitlines() if line.startswith(b"4 ")]
+            if seen == list(users):
+                return
+            self.assertLess(time.monotonic(), deadline, f"requests of {seen}, expected {users}")
+            time.sleep(0.01)
+
+    def test_throttled_respawn(self):
+        self.start()
+        self.release_children()
+        # the first request is in a child when the respawn throttles, the second comes in after it
+        self.assertEqual(self.login("first"), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT)
+        self.assertEqual(self.login("after"), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT, "the module started a child while it throttles")
+        self.forget_children()
+
+    def test_child_that_answered_is_no_early_exit(self):
+        """A child that answered a request, also the request of a child that died, does not count for the throttle."""
+        self.start(ONE_ANSWER_BACKEND)
+        for i in range(self.RESPAWN_LIMIT + 5):
+            with self.subTest(login=i):
+                self.assertEqual(self.login(f"user{i}")[0], "PASS")
+        self.assertGreater(self.started(), self.RESPAWN_LIMIT)
+        self.forget_children()
+
+    def test_queued_request(self):
+        """A request that waits in the backlog gets the backend error too."""
+        self.start()
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            # the only child holds the first request: this one goes to the backlog
+            queued = pool.submit(self.login, "queued")
+            self.wait_requests("first", "queued")
+            self.release_children()
+            self.assertEqual(first.result(), self.ERROR)
+            self.assertEqual(queued.result(), self.ERROR)
+        self.assertEqual(self.started(), self.RESPAWN_LIMIT)
+        self.forget_children()
+
+    @unittest.skipUnless(LINUX, "TCP sockets of the worker from /proc")
+    def test_canceled_request(self):
+        """The request of a client that left gets no answer, also after a respawn moved it to a new child."""
+        self.start()
+
+        def sockets():
+            return sum(detect.tcp_sockets(pid) for pid in self.d.workers())
+
+        before = sockets()
+        with self.d.connect(timeout=20) as c:
+            c.session().send(tacacs.Packet.authen_start(user="gone", data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                        version=tacacs.VERSION_ONE))
+            self.wait_requests("gone")
+        # the worker cancels the request when it closes the connection
+        deadline = time.monotonic() + 10
+        while sockets() > before:
+            self.assertLess(time.monotonic(), deadline, "the worker did not close the connection")
+            time.sleep(0.01)
+        self.release_children()
+        deadline = time.monotonic() + 20
+        while self.started() < self.RESPAWN_LIMIT:
+            self.assertLess(time.monotonic(), deadline, f"only {self.started()} children started")
+            time.sleep(0.05)
+        self.assertEqual(self.login("after"), self.ERROR)
+        self.forget_children()
+
+    @unittest.skipUnless(LINUX, "process census and TCP sockets of the worker from /proc")
+    def test_forget_children_keeps_the_worker_checks(self):
+        """forget_children() forgets only the backend children: a worker that died and a socket a worker holds
+        stay problems."""
+        self.start()
+        self.release_children()
+        self.assertEqual(self.login("first"), self.ERROR)
+        self.assertEqual(self.d.baseline.sockets_held(), [])
+        with self.d.connect(timeout=20):
+            # connect() returns before the master gives the connection to the worker
+            deadline = time.monotonic() + 10
+            while not any(detect.tcp_sockets(pid) > n for pid, n in self.d.baseline.sockets.items()):
+                self.assertLess(time.monotonic(), deadline, "the worker did not get the connection")
+                time.sleep(0.01)
+            self.forget_children()
+            self.assertEqual(len(self.d.baseline.sockets_held()), 1)
+        self.assertEqual(self.d.baseline.sockets_held(), [])
+        (worker,) = self.d.workers()
+        os.kill(worker, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while worker in self.d.workers():
+            self.assertLess(time.monotonic(), deadline, "the worker did not exit")
+            time.sleep(0.05)
+        self.forget_children()
+        self.assertEqual(self.d.baseline.census(), [f"process {worker} below the master died during the test"])
+        self.d.baseline.forget(worker)
 
 
 LIBMAVIS = os.path.join(prefix(), "lib", "libmavis.so")

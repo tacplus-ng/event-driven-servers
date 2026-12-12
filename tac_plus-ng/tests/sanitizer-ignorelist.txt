@@ -37,9 +37,12 @@
 # misc/io_sched.c calls every I/O and timer callback through (void *)
 # casts, from several functions, and fires on the first event.
 src:*/misc/io_sched.c
-# mavis/libmavis_external.c read_from_child() calls the application's
+# mavis/libmavis_external.c answer_outgoing() calls the application's
 # callback (tac_plus-ng/mavis.c mavis_callback()) as void (*)(void *);
-# fires on every answer of an external MAVIS module.
+# fires on every answer of the external module.
+fun:answer_outgoing
+# mavis/libmavis_external-mt.c read_from_child() calls it the same way;
+# fires on every answer of the external-mt module.
 fun:read_from_child
 # mavis/libmavis_remote.c mavis_io() calls it the same way; fires on every
 # answer of the remote module.

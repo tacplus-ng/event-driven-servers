@@ -181,6 +181,25 @@ class Harness(DaemonTestCase):
         os.kill(self.only_worker(d), signal.SIGABRT)
         self.assertTrue(poll(base.census, 15), "SIGABRT of a worker went unnoticed")
 
+    def test_harness_forget_mavis_children_keeps_a_worker_gone_between_the_scans(self):
+        """A worker that exits after snapshot() and before workers() stays in the census."""
+        d = self.start()
+        worker = self.only_worker(d)
+        snapshot = d.snapshot
+
+        def snapshot_then_kill():
+            found = snapshot()
+            os.kill(worker, signal.SIGKILL)
+            self.assertTrue(poll(lambda: worker not in d.workers(), 10), "the worker did not exit")
+            return found
+
+        d.snapshot = snapshot_then_kill
+        base = detect.Baseline(d)
+        del d.snapshot
+        self.assertIn(worker, base.processes)
+        base.forget_mavis_children()
+        self.assertEqual(base.census(), ["process %d below the master died during the test" % worker])
+
     def test_harness_detects_hang(self):
         d = self.start()
         base = detect.Baseline(d)

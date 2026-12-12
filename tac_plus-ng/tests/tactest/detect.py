@@ -99,7 +99,11 @@ class Baseline:
             self.crash_offset, self.reports = _size(self._crash_file), sanitizer_reports(daemon.tmp)
         self._read = (self.crash_offset, dict(self.reports))
         self.processes = daemon.snapshot()
-        self.sockets = {pid: tcp_sockets(pid) for pid in daemon.workers()} if LINUX else {}
+        self.workers = set(daemon.workers())
+        # a process that exited before workers() read it can be a worker: it is not a MAVIS child
+        self.mavis_children = {pid for pid, start in self.processes.items()
+                               if pid not in self.workers and alive(pid, start)}
+        self.sockets = {pid: tcp_sockets(pid) for pid in self.workers} if LINUX else {}
         names = set(daemon.LOGS) | {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(daemon.tmp, "*.log"))}
         self.logs = {name: daemon.log_size(name) for name in names}
 
@@ -110,6 +114,11 @@ class Baseline:
     def forget(self, pid):
         """The test killed or retired this process on purpose."""
         self.processes.pop(pid, None)
+
+    def forget_mavis_children(self):
+        """The test made MAVIS children exit on purpose: forget each live process that was not a worker."""
+        for pid in self.mavis_children:
+            self.forget(pid)
 
     # the detectors; each returns a list of problems
 

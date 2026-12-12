@@ -723,6 +723,9 @@ cache expire FTP = 0</screen>
         <para>When the backends of the <emphasis>external-mt</emphasis> module exit 30 times in 30 seconds, the
         module does not start a new backend for some seconds. In that time, each request gets a backend error. A
         fallback applies if it is configured.</para>
+        <para>The <emphasis>external</emphasis> module does the same when 30 of its backends exit in 30 seconds
+        before they finish their first request. Its other backends continue to answer requests: only a request that
+        needs a new backend gets a backend error.</para>
         <section>
           <title>Configuration directives</title>
           <para>The following configuration directives are available:</para>

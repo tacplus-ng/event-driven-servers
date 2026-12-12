@@ -111,7 +111,6 @@ struct query {
     time_t when;
     u_long counter;
     u_int serial_crc;
-    u_int canceled:1;
     int result;
 };
 
@@ -355,6 +354,7 @@ static void mavis_drop_in(mavis_ctx *mcx)
     RB_tree_delete(mcx->backlog_app_ctx);
     RB_tree_delete(mcx->backlog_serial);
     RB_tree_delete(mcx->backlog_fifo);
+    io_sched_drop(mcx->io, mcx);
     RB_tree_delete(mcx->outgoing);
 
     if (mcx->env) {
@@ -387,6 +387,29 @@ static void write_to_child(struct context *, int);
 static void start_query(struct context *);
 static int mavis_send_in(mavis_ctx *, av_ctx **);
 
+static void answer_outgoing(mavis_ctx *mcx, int cur __attribute__((unused)))
+{
+    rb_node_t *r;
+
+    io_sched_drop(mcx->io, mcx);
+    while ((r = RB_first(mcx->outgoing))) {
+	struct query *q = RB_payload(r, struct query *);
+	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
+    }
+}
+
+// no child takes the request: a backend error, sent from the event loop as child_died() can run in mavis_send_in()
+static void answer_error(mavis_ctx *mcx, struct query *q)
+{
+    q->result = MAVIS_FINAL;
+    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+    RB_insert(mcx->outgoing, q);
+    if (mcx->io_context_parent) {
+	io_sched_drop(mcx->io, mcx);
+	io_sched_add(mcx->io, mcx, (void *) answer_outgoing, 0, 0);
+    }
+}
+
 static void child_died(struct context *ctx, int cur __attribute__((unused)))
 {
     if (ctx->fd_in > -1) {
@@ -407,7 +430,6 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	    ctx->mcx->reaphist[ctx->mcx->reapcur] = io_now.tv_sec + REAPINT;
 	    ctx->mcx->reapcur++;
 	    ctx->mcx->reapcur %= REAPMAX;
-	    ctx->mcx->usage--;
 	} else {
 	    logmsg("%s: %lu: terminated after processing %llu requests", ctx->mcx->argv[0], (u_long) ctx->pid, ctx->mcx->cx[i]->counter);
 	    ctx->mcx->cx[i]->counter = 2;
@@ -433,11 +455,33 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 
 	if (ctx->mcx->cx[i]) {
 	    ctx->mcx->cx[i]->ac = ctx->ac;
+	    ctx->mcx->cx[i]->canceled = ctx->canceled;
 	    ctx->ac = NULL;
 
 	    ctx->mcx->cx_stat[i].counter++;
 	    ctx->mcx->cx_stat[i].counter_p++;
 	    start_query(ctx->mcx->cx[i]);
+	} else if (ctx->ac) {
+	    mavis_ctx *mcx = ctx->mcx;
+	    mcx->usage--;
+	    if (ctx->canceled)
+		av_free(ctx->ac);
+	    else {
+		struct query *q = Xcalloc(1, sizeof(struct query));
+		q->ac = ctx->ac;
+		answer_error(mcx, q);
+	    }
+	    ctx->ac = NULL;
+	    // no child works on a request, so no answer takes the next request from the backlog
+	    while (!mcx->usage && !RB_empty(mcx->backlog_fifo)) {
+		rb_node_t *rbn = RB_first(mcx->backlog_fifo);
+		struct query *q = RB_payload(rbn, struct query *);
+		RB_search_and_delete(mcx->backlog_app_ctx, q);
+		RB_search_and_delete(mcx->backlog_serial, q);
+		RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
+		mcx->backlog_cur--;
+		answer_error(mcx, q);
+	    }
 	}
 
 	if (ctx->fd_err < 0) {
@@ -501,7 +545,6 @@ static void read_from_child(struct context *ctx, int cur)
 		break;
 	    case 3:
 		if (*t == '\n') {
-		    rb_node_t *r;
 		    struct query *q;
 		    char *serial = av_get(ctx->ac, AV_A_SERIAL);
 		    size_t serial_size = strlen(serial) + 1;
@@ -554,21 +597,23 @@ static void read_from_child(struct context *ctx, int cur)
 			    av_set(ctx->ac, AV_A_IDENTITY_SOURCE, ctx->mcx->identity_source_name);
 		    }
 
-		    q = Xcalloc(1, sizeof(struct query));
-		    q->ac = ctx->ac;
+		    if (ctx->canceled) {
+			// the application dropped the request: the answer goes to no one
+			av_free(ctx->ac);
+			ctx->canceled = 0;
+		    } else {
+			q = Xcalloc(1, sizeof(struct query));
+			q->ac = ctx->ac;
+			q->result = result;
+			RB_insert(ctx->mcx->outgoing, q);
+#ifdef DEBUG_RB
+			fprintf(stderr, "EXT insert outgoing %p\n", q);
+#endif
+		    }
 		    ctx->ac = NULL;
 
-		    q->result = result;
-
-		    q->canceled = ctx->canceled;
-		    ctx->canceled = 0;
-
-		    RB_insert(ctx->mcx->outgoing, q);
-#ifdef DEBUG_RB
-		    fprintf(stderr, "EXT insert outgoing %p\n", q);
-#endif
-
 		    if (ctx->mcx->io_context_parent) {
+			mavis_ctx *mcx = ctx->mcx;	// start_query() can free ctx
 			if (!RB_empty(ctx->mcx->backlog_fifo)) {
 			    rb_node_t *rbn = RB_first(ctx->mcx->backlog_fifo);
 			    struct query *qp = RB_payload(rbn, struct query *);
@@ -587,14 +632,7 @@ static void read_from_child(struct context *ctx, int cur)
 			    start_query(ctx);
 			}
 
-			while ((r = RB_first(ctx->mcx->outgoing))) {
-			    struct query *qp = RB_payload(r, struct query *);
-
-			    if (qp->canceled) {
-				RB_delete(ctx->mcx->outgoing, r);
-			    } else
-				((void (*)(void *)) qp->ac->app_cb) (qp->ac->app_ctx);
-			}
+			answer_outgoing(mcx, -1);
 		    }
 		    DebugOut(DEBUG_MAVIS);
 		    return;
@@ -812,6 +850,8 @@ static void start_query(struct context *ctx)
 
 	Debug((DEBUG_PROC, "starting query on child %d (%s)\n", ctx->index, av_get(ctx->ac, AV_A_SERIAL)));
 	ctx->in_use = 1;
+	// each request of the child, also one from the backlog or of a child that died: child_died() reads it
+	ctx->counter++;
 
 	ctx->b_in_len = ctx->b_in_off = ctx->b_out_len = ctx->b_out_off = 0;
 	l = av_array_to_char(ctx->ac, ctx->b_out, sizeof(ctx->b_out) - 3, NULL);
@@ -895,15 +935,16 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	/* If none found: fork a new child process */
 	if (i == mcx->child_max) {
 	    for (i = 0; i < mcx->child_max && mcx->cx[i]; i++);
-	    if (0 > fork_child(mcx, i))
-		return MAVIS_IGNORE;
+	    if (0 > fork_child(mcx, i)) {
+		av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+		return MAVIS_FINAL;
+	    }
 	}
 
 	mcx->cx[i]->ac = *ac;
 	*ac = NULL;
 
 	mcx->usage++;
-	mcx->cx[i]->counter++;
 	mcx->cx_stat[i].counter++;
 	mcx->cx_stat[i].counter_p++;
 	start_query(mcx->cx[i]);
