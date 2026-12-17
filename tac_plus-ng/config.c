@@ -1231,8 +1231,9 @@ struct parse_etc_hosts_data {
 };
 
 
-static void parse_etc_hosts(struct sym *parentsym, char *url, struct parse_etc_hosts_data *data)
+static void parse_etc_hosts(struct sym *parentsym, char *url, void *d)
 {
+    struct parse_etc_hosts_data *data = (struct parse_etc_hosts_data *) d;
     struct sym sym = {.filename = url,.line = 1,.env_valid = 1 };
 
     char *buf;
@@ -3106,8 +3107,9 @@ struct add_mac_from_file_data {
     tac_realm *r;
 };
 
-static void add_mac_from_file(struct sym *parent_sym, char *url, struct add_mac_from_file_data *data)
+static void add_mac_from_file(struct sym *parent_sym, char *url, void *d)
 {
+    struct add_mac_from_file_data *data = (struct add_mac_from_file_data *) d;
     struct sym sym = { .filename = url, .line = 1 };
 
     char *buf;
@@ -4812,8 +4814,9 @@ struct parse_file_data {
     tac_net *net;
 };
 
-static void parse_file(struct sym *parentsym, char *url, struct parse_file_data *data)
+static void parse_file(struct sym *parentsym, char *url, void *d)
 {
+    struct parse_file_data *data = (struct parse_file_data *) d;
     struct sym sym = {.filename = url,.line = 1 };
 
     char *buf;
