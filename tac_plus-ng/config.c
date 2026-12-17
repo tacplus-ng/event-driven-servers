@@ -1052,11 +1052,60 @@ struct fingerprint *lookup_fingerprint(struct context *ctx)
 #endif
 
 static struct sym *globerror_sym = NULL;
+static int file_is_optional = -1;
 
 static int globerror(const char *epath, int eerrno)
 {
-    report_cfg_error(LOG_ERR, ~0, "%s:%u: glob(%s): %s", globerror_sym->filename, globerror_sym->line, epath, strerror(eerrno));
+    if (!file_is_optional)
+	parse_error(globerror_sym, "%s: %s", epath, strerror(eerrno));
+    report_cfg_error(LOG_WARNING, ~0, "%s:%u: %s: %s", globerror_sym->filename, globerror_sym->line, epath, strerror(eerrno));
     return 0;
+}
+
+void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), void *data)
+{
+    parse(sym, S_file);
+    int flag = 0;
+    sym_get(sym);
+    file_is_optional = -1;
+    if (sym->code == S_optional || sym->code == S_mandatory) {
+	sym_get(sym);
+	file_is_optional = sym->code == S_optional;
+	flag = 1;
+    }
+    if (sym->code != S_equal) {
+	if (flag)
+	    parse_error_expect(sym, S_equal, S_unknown);
+	else
+	    parse_error_expect(sym, S_equal, S_optional, S_mandatory, S_unknown);
+    }
+    sym_get(sym);
+
+    globerror_sym = sym;
+    glob_t globbuf = { 0 };
+
+    char *path = confdir_strdup(sym->buf);
+    switch(glob(path, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
+    case 0:
+	for (int i = 0; i < (int) globbuf.gl_pathc; i++)
+	    fun(sym, globbuf.gl_pathv[i], data);
+	break;
+    case GLOB_NOMATCH:
+	globerror(sym->buf, ENOENT);
+	break;
+    case GLOB_NOSPACE:
+	globerror(sym->buf, ENOMEM);
+	break;
+    case GLOB_ABORTED:
+	globerror(sym->buf, EACCES);
+	break;
+    default:
+	globerror(sym->buf, EINVAL);
+	break;
+    }
+    free(path);
+    globfree(&globbuf);
+    sym_get(sym);
 }
 
 static time_t parse_date(struct sym *sym, time_t offset);
@@ -1178,22 +1227,25 @@ static struct dns_forward_mapping *dns_lookup_a(tac_realm *r, char *name, int re
     return NULL;
 }
 
-static void parse_etc_hosts(char *url, tac_realm *r)
+struct parse_etc_hosts_data {
+    tac_realm *realm;
+};
+
+
+static void parse_etc_hosts(struct sym *parentsym, char *url, struct parse_etc_hosts_data *data)
 {
     struct sym sym = {.filename = url,.line = 1,.env_valid = 1 };
-    if (setjmp(sym.env))
-	tac_exit(EX_CONFIG);
 
     char *buf;
     int bufsize;
 
-    char *filename = confdir_strdup(url);
-    if (cfg_open_and_read(filename, &buf, &bufsize)) {
-	free(filename);
-	report_cfg_error(LOG_ERR, ~0, "Couldn't open %s: %s", url, strerror(errno));
-	return;
+    if (cfg_open_and_read(url, &buf, &bufsize)) {
+	if (file_is_optional) {
+	    report_cfg_error(LOG_WARNING, ~0, "Couldn't open %s: %s", url, strerror(errno));
+	    return;
+	}
+	parse_error(parentsym, "Couldn't open %s: %s", url, strerror(errno));
     }
-    free(filename);
 
     sym.tlen = sym.len = bufsize;
     sym.tin = sym.in = buf;
@@ -1220,11 +1272,11 @@ static void parse_etc_hosts(char *url, tac_realm *r)
 	}
 	if (sym.code != S_eof) {
 	    char *firstname = strdup(sym.buf);
-	    add_revmap(r, &a, firstname, cm, 0);
+	    add_revmap(data->realm, &a, firstname, cm, 0);
 
 	    // add forward mapping for all hostnames:
 	    do {
-		dns_add_a(&r->dns_tree_a, &a, firstname);
+		dns_add_a(&data->realm->dns_tree_a, &a, firstname);
 		sym_get(&sym);
 	    }
 	    while (sym.code != S_eof && sym.line == line);
@@ -2061,29 +2113,8 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 		switch (sym->code) {
 		case S_file:
 		    {
-			glob_t globbuf = { 0 };
-
-			sym_get(sym);
-			parse(sym, S_equal);
-			// dns preload file = /etc/hosts
-
-			globerror_sym = sym;
-
-			switch (glob(sym->buf, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
-			case 0:
-			    for (int i = 0; i < (int) globbuf.gl_pathc; i++)
-				parse_etc_hosts(globbuf.gl_pathv[i], r);
-			    break;
-#ifdef GLOB_NOMATCH
-			case GLOB_NOMATCH:
-			    globerror(sym->buf, ENOENT);
-			    break;
-#endif				/* GLOB_NOMATCH */
-			default:
-			    parse_etc_hosts(sym->buf, r);
-			}
-			globfree(&globbuf);
-			sym_get(sym);
+			struct parse_etc_hosts_data data = { .realm = r };
+			glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_etc_hosts, &data);
 			continue;
 		    }
 		case S_address:
@@ -3071,17 +3102,25 @@ static void add_mac(struct sym *sym, tac_group *g, tac_realm *r)
     sym_get(sym);
 }
 
-static void add_mac_from_file(struct sym *parent_sym, char *url, tac_group *g, tac_realm *r)
+struct add_mac_from_file_data {
+    tac_group *g;
+    tac_realm *r;
+};
+
+static void add_mac_from_file(struct sym *parent_sym, char *url, struct add_mac_from_file_data *data)
 {
     struct sym sym = { .filename = url, .line = 1 };
 
     char *buf;
     int bufsize;
 
-    char *filename = confdir_strdup(url);
-    if (cfg_open_and_read(filename, &buf, &bufsize))
+    if (cfg_open_and_read(sym.buf, &buf, &bufsize)) {
+	if (file_is_optional) {
+	    report_cfg_error(LOG_WARNING, ~0, "Couldn't open %s: %s", url, strerror(errno));
+	    return;
+	}
 	parse_error(parent_sym, "Couldn't open %s: %s", url, strerror(errno));
-    free(filename);
+    }
 
     sym.tlen = sym.len = bufsize;
     sym.tin = sym.in = buf;
@@ -3089,7 +3128,7 @@ static void add_mac_from_file(struct sym *parent_sym, char *url, tac_group *g, t
     sym_init(&sym);
 
     while (sym.code != S_eof)
-	add_mac(&sym, g, r);
+	add_mac(&sym, data->g, data->r);
 
     cfg_close(url, buf, bufsize);
 }
@@ -3108,28 +3147,8 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
 
 	    break;
 	case S_file: {
-	    sym_get(sym);
-	    parse(sym, S_equal);
-
-	    glob_t globbuf = { 0 };
-	    globerror_sym = sym;
-
-	    switch (glob(sym->buf, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
-	    case 0:
-		for (int i = 0; i < (int) globbuf.gl_pathc; i++)
-		    add_mac_from_file(sym, globbuf.gl_pathv[i], g, r);
-		break;
-#ifdef GLOB_NOMATCH
-	    case GLOB_NOMATCH:
-		globerror(sym->buf, ENOENT);
-		break;
-#endif				/* GLOB_NOMATCH */
-	    default:
-		add_mac_from_file(sym, sym->buf, g, r);
-	    }
-	    sym_get(sym);
-	    globfree(&globbuf);
-	    break;
+	    struct add_mac_from_file_data data = { .g = g, .r = r };
+	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &add_mac_from_file, &data);
 	}
 	default:
 	    parse_error_expect(sym, S_file, S_equal, S_unknown);
@@ -4788,7 +4807,13 @@ static void add_net(struct sym *sym, radixtree_t *ht, tac_net *net)
     radix_add(ht, &a, cm, net);
 }
 
-static void parse_file(char *url, radixtree_t *ht, tac_host *host, tac_net *net)
+struct parse_file_data {
+    radixtree_t *ht;
+    tac_host *host;
+    tac_net *net;
+};
+
+static void parse_file(struct sym *parentsym, char *url, struct parse_file_data *data)
 {
     struct sym sym = {.filename = url,.line = 1 };
 
@@ -4796,9 +4821,11 @@ static void parse_file(char *url, radixtree_t *ht, tac_host *host, tac_net *net)
     int bufsize;
 
     if (cfg_open_and_read(url, &buf, &bufsize)) {
-	report_cfg_error(LOG_ERR, ~0, "Couldn't open %s: %s", url, strerror(errno));
-	report_cfg_error(LOG_ERR, ~0, "Exiting.");
-	tac_exit(EX_NOINPUT);
+	if (file_is_optional) {
+	    report_cfg_error(LOG_WARNING, ~0, "Couldn't open %s: %s", url, strerror(errno));
+	    return;
+	}
+	parse_error(parentsym, "Couldn't open %s: %s", url, strerror(errno));
     }
 
     sym.tlen = sym.len = bufsize;
@@ -4807,10 +4834,10 @@ static void parse_file(char *url, radixtree_t *ht, tac_host *host, tac_net *net)
     sym_init(&sym);
 
     while (sym.code != S_eof) {
-	if (host)
-	    add_host(&sym, ht, host);
-	if (net)
-	    add_net(&sym, ht, net);
+	if (data->host)
+	    add_host(&sym, data->ht, data->host);
+	if (data->net)
+	    add_net(&sym, data->ht, data->net);
 	sym_get(&sym);
     }
 
@@ -5042,29 +5069,8 @@ static void parse_host_attr(struct sym *sym, tac_realm *r, tac_host *host)
     case S_address:
 	sym_get(sym);
 	if (sym->code == S_file) {
-	    glob_t globbuf = { 0 };
-
-	    sym_get(sym);
-
-	    parse(sym, S_equal);
-
-	    globerror_sym = sym;
-
-	    switch (glob(sym->buf, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
-	    case 0:
-		for (int i = 0; i < (int) globbuf.gl_pathc; i++)
-		    parse_file(globbuf.gl_pathv[i], r->hosttree, host, NULL);
-		break;
-#ifdef GLOB_NOMATCH
-	    case GLOB_NOMATCH:
-		globerror(sym->buf, ENOENT);
-		break;
-#endif				/* GLOB_NOMATCH */
-	    default:
-		parse_file(sym->buf, r->hosttree, host, NULL);
-	    }
-	    globfree(&globbuf);
-	    sym_get(sym);
+	    struct parse_file_data data = { .ht = r->hosttree, .host = host };
+	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
 	} else {
 	    parse(sym, S_equal);
 	    do {
@@ -5796,28 +5802,8 @@ static void parse_net(struct sym *sym, tac_realm *r, tac_user *user, tac_net *pa
 	case S_address:
 	    sym_get(sym);
 	    if (sym->code == S_file && !sym->flag_prohibit_include) {
-		glob_t globbuf = { 0 };
-		sym_get(sym);
-
-		parse(sym, S_equal);
-
-		globerror_sym = sym;
-
-		switch (glob(sym->buf, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
-		case 0:
-		    for (int i = 0; i < (int) globbuf.gl_pathc; i++)
-			parse_file(globbuf.gl_pathv[i], net->nettree, NULL, net);
-		    break;
-#ifdef GLOB_NOMATCH
-		case GLOB_NOMATCH:
-		    globerror(sym->buf, ENOENT);
-		    break;
-#endif				/* GLOB_NOMATCH */
-		default:
-		    parse_file(sym->buf, net->nettree, NULL, net);
-		}
-		globfree(&globbuf);
-		sym_get(sym);
+		struct parse_file_data data = { .ht = net->nettree, .net = net };
+		glob_helper(sym, (void (*)(struct sym *, char *, void *)) &parse_file, &data);
 	    } else {
 		parse(sym, S_equal);
 		do {

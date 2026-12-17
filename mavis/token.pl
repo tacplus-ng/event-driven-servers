@@ -256,6 +256,7 @@ not				S_not
 old-draft			S_olddraft
 opap				S_opap
 optional			S_optional
+mandatory			S_mandatory
 orphan				S_orphan
 out				S_out
 pap				S_pap
