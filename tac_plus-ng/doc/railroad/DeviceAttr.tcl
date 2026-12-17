@@ -62,6 +62,11 @@ set all_graphs {
         }
         {line
           'file '= filePath
+	  {optx
+            'mandatory
+            'optional
+	  }
+          filePath
         }
       }
     }
