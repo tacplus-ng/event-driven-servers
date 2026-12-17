@@ -1066,7 +1066,6 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
 {
     parse(sym, S_file);
     int flag = 0;
-    sym_get(sym);
     file_is_optional = -1;
     if (sym->code == S_optional || sym->code == S_mandatory) {
 	sym_get(sym);
