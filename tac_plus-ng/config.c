@@ -1082,7 +1082,8 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
 
 #define FILE_URL_PREFIX "file://"
 #define FILE_URL_PREFIX_LEN sizeof(FILE_URL_PREFIX) - 1
-    int is_file = sym->buf[0] == '/' || !strncasecmp(sym->buf, FILE_URL_PREFIX, FILE_URL_PREFIX_LEN);
+    int is_file_url = !strncasecmp(sym->buf, FILE_URL_PREFIX, FILE_URL_PREFIX_LEN);
+    int is_file = sym->buf[0] == '/' || is_file_url;
 
     if (!is_file) {
 	fun(sym, sym->buf, data);
@@ -1093,7 +1094,7 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
     globerror_sym = sym;
     glob_t globbuf = { 0 };
 
-    char *path = confdir_strdup(sym->buf);
+    char *path = confdir_strdup(is_file_url ? sym->buf + FILE_URL_PREFIX_LEN : sym->buf);
 
     if (!access(path, F_OK))
 	fun(sym, path, data);
