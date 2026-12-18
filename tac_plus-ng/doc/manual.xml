@@ -613,9 +613,9 @@ LimitCORE=0</screen>
               <emphasis>address</emphasis>-to-<emphasis>hostname</emphasis>
               mappings from <emphasis>file</emphasis> (see your
               <literal>hosts</literal>(5) manpage for syntax).</para>
-              <para>If the <literal>mandatory</literal> option is given the daemon will
-              consider a failure to open <emphasis>file</emphasis> a fatal parse error.
-              Default is <literal>optional</literal>.</para>
+              <para>If the <literal>optional</literal> option is given the daemon will
+              ignore a failure to open <emphasis>file</emphasis>.
+              Default is <literal>mandatory</literal>.</para>
               <para>Example:</para>
               <screen xml:space="preserve">dns preload address 1.2.3.4 = router.example.com
 dns preload file = /etc/hosts
@@ -2699,11 +2699,9 @@ tacacs-server host 192.168.0.1 single-connection key your key here</screen>
           <para>Add the addresses from <emphasis>file</emphasis> to the
               current device definition. Shell wildcard patterns are expanded by
               <literal>glob(3)</literal>.</para>
-          <para>If the <literal>mandatory</literal> option is given the daemon will
-               consider a failure to open <emphasis>file</emphasis> a fatal parse error.
-               Default is <literal>optional</literal>.</para>
-        </listitem>
-        <listitem>
+          <para>If the <literal>optional</literal> option is given the daemon will
+              ignore a failure to open <emphasis>file</emphasis>.
+              Default is <literal>mandatory</literal>.</para>
           <para><literal>single-connection</literal> (
               <literal>may-close</literal> ) <literal>=</literal> (
               <literal>yes</literal> | <literal>no</literal> )</para>

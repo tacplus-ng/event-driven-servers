@@ -1066,10 +1066,10 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
 {
     parse(sym, S_file);
     int flag = 0;
-    file_is_optional = -1;
+    file_is_optional = 0;
     if (sym->code == S_optional || sym->code == S_mandatory) {
-	sym_get(sym);
 	file_is_optional = sym->code == S_optional;
+	sym_get(sym);
 	flag = 1;
     }
     if (sym->code != S_equal) {
@@ -1080,27 +1080,37 @@ void glob_helper(struct sym *sym, void (*fun)(struct sym *, char *, void *), voi
     }
     sym_get(sym);
 
+#define FILE_URL_PREFIX "file://"
+#define FILE_URL_PREFIX_LEN sizeof(FILE_URL_PREFIX) - 1
+    int is_file = sym->buf[0] == '/' || !strncasecmp(sym->buf, FILE_URL_PREFIX, FILE_URL_PREFIX_LEN);
+
+    if (!is_file) {
+	fun(sym, sym->buf, data);
+	sym_get(sym);
+	return;
+    }
+
     globerror_sym = sym;
     glob_t globbuf = { 0 };
 
     char *path = confdir_strdup(sym->buf);
-    switch(glob(path, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
-    case 0:
-	for (int i = 0; i < (int) globbuf.gl_pathc; i++)
-	    fun(sym, globbuf.gl_pathv[i], data);
-	break;
-    case GLOB_NOMATCH:
-	globerror(sym->buf, ENOENT);
-	break;
-    case GLOB_NOSPACE:
-	globerror(sym->buf, ENOMEM);
-	break;
-    case GLOB_ABORTED:
-	globerror(sym->buf, EACCES);
-	break;
-    default:
-	globerror(sym->buf, EINVAL);
-	break;
+
+    if (!access(path, F_OK))
+	fun(sym, path, data);
+    else {
+	switch(glob(path, GLOB_ERR | GLOB_NOESCAPE | GLOB_NOMAGIC | GLOB_BRACE, globerror, &globbuf)) {
+	case 0:
+	    for (int i = 0; i < (int) globbuf.gl_pathc; i++)
+		fun(sym, globbuf.gl_pathv[i], data);
+	    break;
+#ifdef GLOB_NOMATCH
+	case GLOB_NOMATCH:
+	    globerror(sym->buf, ENOENT);
+	    break;
+#endif
+	default:
+	    ; // error already logged by globerror()
+	}
     }
     free(path);
     globfree(&globbuf);
@@ -1234,7 +1244,7 @@ struct parse_etc_hosts_data {
 static void parse_etc_hosts(struct sym *parentsym, char *url, void *d)
 {
     struct parse_etc_hosts_data *data = (struct parse_etc_hosts_data *) d;
-    struct sym sym = {.filename = url,.line = 1,.env_valid = 1 };
+    struct sym sym = {.filename = url,.line = 1 };
 
     char *buf;
     int bufsize;
@@ -3115,7 +3125,7 @@ static void add_mac_from_file(struct sym *parent_sym, char *url, void *d)
     char *buf;
     int bufsize;
 
-    if (cfg_open_and_read(sym.buf, &buf, &bufsize)) {
+    if (cfg_open_and_read(url, &buf, &bufsize)) {
 	if (file_is_optional) {
 	    report_cfg_error(LOG_WARNING, ~0, "Couldn't open %s: %s", url, strerror(errno));
 	    return;
@@ -3150,6 +3160,7 @@ static void parse_endpoint_group(struct sym *sym, tac_group *g, tac_realm *r)
 	case S_file: {
 	    struct add_mac_from_file_data data = { .g = g, .r = r };
 	    glob_helper(sym, (void (*)(struct sym *, char *, void *)) &add_mac_from_file, &data);
+	    break;
 	}
 	default:
 	    parse_error_expect(sym, S_file, S_equal, S_unknown);
