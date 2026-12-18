@@ -3657,7 +3657,10 @@ void eval_ruleset_prompt(tac_session *session)
 	return;
     session->flag_rule_prompt = BISTATE_YES;
     session->eval_prompt_only = BISTATE_YES;
+    // the prompt pass selects a prompt only: a regex match error in it does not decide about access
+    int bad_backend_data = session->bad_backend_data;
     eval_ruleset_prompt_r(session, session->ctx->realm, session->ctx->realm->script_realm_parent_first);
+    session->bad_backend_data = bad_backend_data;
     session->eval_prompt_only = BISTATE_NO;
 }
 
@@ -6580,6 +6583,13 @@ static int tac_script_cond_eval_res(tac_session *session, struct mavis_cond *m, 
     return res;
 }
 
+// a regex that stops with an error cannot decide: the "if" denies, and an access decision fails
+static void tac_mavis_cond_match_error(tac_session *session, struct mavis_cond *m, char *error)
+{
+    report(session, LOG_ERR, ~0, "line %u: regex '%s': %s", m->line, m->s.rhs_txt, error);
+    session->bad_backend_data = 1;
+}
+
 static int tac_mavis_cond_compare(tac_session *session, struct mavis_cond *m, char *name, size_t name_len)
 {
     char mac[13];
@@ -6598,10 +6608,22 @@ static int tac_mavis_cond_compare(tac_session *session, struct mavis_cond *m, ch
 	res = mypcre2_match((pcre2_code *) m->s.rhs, (PCRE2_SPTR) name, (PCRE2_SIZE) name_len, 0, 0, match_data, NULL);
 	pcre2_match_data_free(match_data);
 	hint = "pcre2";
+	if (res < 0 && res != PCRE2_ERROR_NOMATCH) {
+	    PCRE2_UCHAR buffer[256];
+	    pcre2_get_error_message(res, buffer, sizeof(buffer));
+	    tac_mavis_cond_match_error(session, m, (char *) buffer);
+	}
 #endif
 	res = -1 < res;
-    } else
-	res = !regexec((regex_t *) m->s.rhs, name, 0, NULL, 0);
+    } else {
+	int rc = regexec((regex_t *) m->s.rhs, name, 0, NULL, 0);
+	if (rc && rc != REG_NOMATCH) {
+	    char buffer[256];
+	    regerror(rc, (regex_t *) m->s.rhs, buffer, sizeof(buffer));
+	    tac_mavis_cond_match_error(session, m, buffer);
+	}
+	res = !rc;
+    }
     if (m->s.token == S_password && !(session->debug & DEBUG_USERINPUT_FLAG))
 	name = "<hidden>";
     report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, " %s: '%s' <=> '%s' = %d", hint, m->s.rhs_txt, name, res);

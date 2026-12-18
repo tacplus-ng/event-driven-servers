@@ -737,7 +737,7 @@ struct tac_session {
 	BISTATE(passwd_mustchange);
 	BISTATE(passwd_changeable);
 	BISTATE(user_is_session_specific);
-	BISTATE(bad_backend_data);	/* a malformed list or profile from MAVIS: no script, reply or MFA decision permits */
+	BISTATE(bad_backend_data);	/* a malformed list or profile from MAVIS, or a regex match error: no script, reply or MFA decision permits */
 	BISTATE(username_rewritten);
 	BISTATE(rewritten_before_lookup);
 	BISTATE(chpass);

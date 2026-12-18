@@ -233,7 +233,7 @@ void send_author_reply_final(tac_session *session, u_char status, char *msg, cha
 {
     if (session->bad_backend_data) {
 	if (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL) {
-	    report(session, LOG_ERR, ~0, "user %s: malformed backend data, authorization fails", session->username.txt);
+	    report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, authorization fails", session->username.txt);
 	    status = TAC_PLUS_AUTHOR_STATUS_FAIL;
 	}
 	arg_cnt = 0;
@@ -396,7 +396,7 @@ static int delay_packet(struct context *, tac_pak *, int);
 void send_authen_reply(tac_session *session, int status, char *msg, int msg_len, u_char *data, int data_len, u_char flags)
 {
     if (session->bad_backend_data && status == TAC_PLUS_AUTHEN_STATUS_PASS) {
-	report(session, LOG_ERR, ~0, "user %s: malformed backend data, authentication fails", session->username.txt);
+	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, authentication fails", session->username.txt);
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
     }
     if (data && !data_len)
@@ -466,7 +466,7 @@ static void set_response_authenticator(tac_session *session, rad_pak_hdr *pak)
 static int rad_send_reply(tac_session *session, u_char status)
 {
     if (session->bad_backend_data && status != RADIUS_CODE_ACCESS_REJECT && status != RADIUS_CODE_ACCOUNTING_RESPONSE) {
-	report(session, LOG_ERR, ~0, "user %s: malformed backend data, access is rejected", session->username.txt);
+	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, access is rejected", session->username.txt);
 	status = RADIUS_CODE_ACCESS_REJECT;
     }
     if (session->bad_backend_data) {

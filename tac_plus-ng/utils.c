@@ -2213,6 +2213,18 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 }
 #endif
 
+// a filter decides about the log line only: it does not see or change the request state, and a regex match error writes the line
+static int log_filter_drops(tac_session *session, struct mavis_action *filter)
+{
+    if (!session)
+	return 0;
+    int bad_backend_data = session->bad_backend_data;
+    session->bad_backend_data = 0;
+    int drop = tac_script_eval_r(session, filter, S_realm) == S_deny && !session->bad_backend_data;
+    session->bad_backend_data = bad_backend_data;
+    return drop;
+}
+
 void log_exec(tac_session *session, struct context *ctx, enum token token, time_t sec)
 {
     tac_realm *r = ctx->realm;
@@ -2271,7 +2283,7 @@ void log_exec(tac_session *session, struct context *ctx, enum token token, time_
 		    return;
 		}
 
-		if (lf->filter && tac_script_eval_r(session, lf->filter, S_realm) == S_deny)
+		if (lf->filter && log_filter_drops(session, lf->filter))
 		    continue;
 
 		sockaddr_union syslog_src;

@@ -255,26 +255,35 @@ static int good_gid(struct gid_list *l, u_long gid)
     return 0;
 }
 
+static int rx_error = 0;		// a filter regex stopped with an error: the filter cannot say which groups pass
+
 static int rxmatch(void *v, char *s, enum token token)
 {
-#ifdef WITH_PCRE2
-    int pcre_res = 0;
-    pcre2_match_data *match_data = NULL;
-#endif
+    char buffer[256];
     switch (token) {
     case S_slash:
 #ifdef WITH_PCRE2
-	match_data = pcre2_match_data_create_from_pattern((pcre2_code *) v, NULL);
-	pcre_res = mypcre2_match((pcre2_code *) v, (PCRE2_SPTR8) s, PCRE2_ZERO_TERMINATED, 0, 0, match_data, NULL);
-	if (pcre_res < 0 && pcre_res != PCRE2_ERROR_NOMATCH) {
-	    report_cfg_error(LOG_INFO, ~0, "PCRE2 matching error: %d", pcre_res);
+	{
+	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern((pcre2_code *) v, NULL);
+	    int pcre_res = mypcre2_match((pcre2_code *) v, (PCRE2_SPTR8) s, PCRE2_ZERO_TERMINATED, 0, 0, match_data, NULL);
+	    pcre2_match_data_free(match_data);
+	    if (pcre_res > -1 || pcre_res == PCRE2_ERROR_NOMATCH)
+		return -1 < pcre_res;
+	    pcre2_get_error_message(pcre_res, (PCRE2_UCHAR *) buffer, sizeof(buffer));
+	    break;
 	}
-	pcre2_match_data_free(match_data);
-	return -1 < pcre_res;
 #endif
     default:
-	return !regexec((regex_t *) v, s, 0, NULL, 0);
+	{
+	    int rc = regexec((regex_t *) v, s, 0, NULL, 0);
+	    if (!rc || rc == REG_NOMATCH)
+		return !rc;
+	    regerror(rc, (regex_t *) v, buffer, sizeof(buffer));
+	}
     }
+    logmsg("%s: filter regex: %s, the answer fails", MAVIS_name, buffer);
+    rx_error = 1;
+    return 0;
 }
 
 static int good_name(struct regex_list *l, char *s)
@@ -339,6 +348,7 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 	av_list_refuse(*ac, a, MAVIS_name);
 	return MAVIS_FINAL;
     }
+    rx_error = 0;
     if (mcx->resolve_gid) {
 	s = av_get(*ac, AV_A_GID);
 
@@ -410,6 +420,8 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 	av_list_set(*ac, AV_A_MEMBEROF, &l);
     }
 
+    if (rx_error)
+	av_refuse_answer(*ac);
     return MAVIS_FINAL;
 }
 
