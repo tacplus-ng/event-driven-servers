@@ -9,12 +9,14 @@ set all_graphs {
           '= CIDR
         }
         {line
-          'file '=
+          'file
 	  {optx
-            'mandatory
-            'optional
+            {or
+              'mandatory
+              'optional
+	    }
 	  }
-          filePath
+          '= filePath
         }
       }
     }
