@@ -3122,6 +3122,11 @@ A <literal>motd banner</literal> set by a script (see "Access Control Lists") ta
                 <entry>256</entry>
                 <entry>Ignore TACACS+ authorization AV pairs that lack the <literal>=</literal>/<literal>*</literal> separator.</entry>
               </row>
+              <row>
+                <entry>9</entry>
+                <entry>512</entry>
+                <entry>Ignore the request authenticator when calcuculating a RADIUS Accounting-Response Message-Authenticator.</entry>
+              </row>
             </tbody>
           </tgroup>
         </informaltable>
