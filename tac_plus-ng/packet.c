@@ -134,7 +134,11 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 
     if (session->ctx->radius_1_1 == BISTATE_NO) {
 #ifdef WITH_SSL
-	memcpy(pak->pak.rad.authenticator, session->radius_data->pak_in->authenticator, 16);
+	// an Accounting-Response signs a zero vector, unless it answers a Status-Server (RFC 5997 3)
+	if (code == RADIUS_CODE_ACCOUNTING_RESPONSE && session->radius_data->pak_in->code != RADIUS_CODE_STATUS_SERVER)
+	    memset(pak->pak.rad.authenticator, 0, 16);
+	else
+	    memcpy(pak->pak.rad.authenticator, session->radius_data->pak_in->authenticator, 16);
 	u_char *ma = data;
 	/* RFC 3579 3.2: the value octets are zero when the HMAC is computed. */
 	memset(ma + 2, 0, 16);
