@@ -142,8 +142,8 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 	*ma++ = RADIUS_MA_RESERVE;
 	u_int ma_len = 16;
 	HMAC(EVP_md5(), session->ctx->key->key, session->ctx->key->len, (const unsigned char *) &pak->pak.rad, len, ma, &ma_len);
-	memset(pak->pak.rad.authenticator, 0, 16);
 #endif
+	memset(pak->pak.rad.authenticator, 0, 16);
 	set_response_authenticator(session, &pak->pak.rad);
     }
 
