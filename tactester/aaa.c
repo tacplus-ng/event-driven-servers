@@ -892,6 +892,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    // message authenticator is optional for accounting, but will be validated if present
 	    u_char cma[16];
 	    u_int ma_len = 16;
+	    memset(ipkt->authenticator, 0, 16);
 	    HMAC(EVP_md5(), aaa->conn->key, strlen(aaa->conn->key), (u_char *) ipkt, ipkt_len, cma, &ma_len);
 	    if (memcmp(ima, cma, 16))
 		return -1;
