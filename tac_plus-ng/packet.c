@@ -142,8 +142,8 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 	*ma++ = RADIUS_MA_RESERVE;
 	u_int ma_len = 16;
 	HMAC(EVP_md5(), session->ctx->key->key, session->ctx->key->len, (const unsigned char *) &pak->pak.rad, len, ma, &ma_len);
-#endif
 	memset(pak->pak.rad.authenticator, 0, 16);
+#endif
 	set_response_authenticator(session, &pak->pak.rad);
     }
 
@@ -158,7 +158,7 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 size_t rad_ma_reserve(tac_session *session __attribute__((unused)))
 {
 #ifdef WITH_SSL
-    if (session && session->ctx && session->ctx->radius_1_1 != BISTATE_NO)
+    if (session && session->ctx && session->ctx->radius_1_1 == BISTATE_NO)
 	return RADIUS_MA_RESERVE;
 #endif
     return 0;
