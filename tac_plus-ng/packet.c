@@ -158,10 +158,10 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 size_t rad_ma_reserve(tac_session *session __attribute__((unused)))
 {
 #ifdef WITH_SSL
-    if (session && session->ctx && session->ctx->radius_1_1 != BISTATE_NO)
-	return RADIUS_MA_RESERVE;
+    if (session && session->ctx && session->ctx->radius_1_1 == BISTATE_YES)
+	return 0;
 #endif
-    return 0;
+    return RADIUS_MA_RESERVE;
 }
 
 /* send an accounting response packet */
