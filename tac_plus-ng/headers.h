@@ -562,6 +562,7 @@ struct radius_data {
     size_t pak_in_len;
     size_t data_len;
     int attr_dropped;	/* an authorization attribute did not fit an EAP reply */
+    int message_authenticator_seen;
     union {
 	rad_pak_hdr pak;
 	u_char data[4096];
@@ -1126,6 +1127,7 @@ extern int die_when_idle;
 #define CLIENT_BUG_NOT_OBFUSCATED	0x40
 #define CLIENT_BUG_BAD_TLS_VERSION	0x80
 #define CLIENT_BUG_MALFORMED_NAS_ARGS	0x100
+#define CLIENT_BUG_RADIUS_ACCT_MA_LEGACY	0x200
 #define CLIENT_BUG_NO_INHERIT		0x80000000
 
 char *check_client_bug_invalid_remote_address(tac_session *);

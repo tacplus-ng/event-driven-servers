@@ -118,6 +118,8 @@ static void set_response_authenticator(tac_session * session, rad_pak_hdr * pak)
 static tac_pak *new_rad_pak(tac_session *session, u_char code)
 {
     size_t reserve = rad_ma_reserve(session);
+    if ((code == RADIUS_CODE_ACCOUNTING_RESPONSE) && !session->radius_data->message_authenticator_seen)
+	reserve = 0;
     session->radius_data->data_len += reserve;
     int len = session->radius_data->data_len + RADIUS_HDR_SIZE;
     tac_pak *pak = mem_alloc(session->ctx->mem, sizeof(struct tac_pak) + len);
@@ -132,9 +134,15 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
     // the Message-Authenticator goes first: radcli 1.5 refuses a reply that has it elsewhere
     memcpy(data + reserve, session->radius_data->data, session->radius_data->data_len - reserve);
 
-    if (session->ctx->radius_1_1 == BISTATE_NO) {
 #ifdef WITH_SSL
-	memcpy(pak->pak.rad.authenticator, session->radius_data->pak_in->authenticator, 16);
+    if (reserve) {
+	// an Accounting-Response signs a zero vector, unless it answers a Status-Server (RFC 5997 3)
+	if ((session->ctx->host->bug_compatibility & CLIENT_BUG_RADIUS_ACCT_MA_LEGACY) &&
+	    (code == RADIUS_CODE_ACCOUNTING_RESPONSE) &&
+	    (session->radius_data->pak_in->code != RADIUS_CODE_STATUS_SERVER))
+	    memset(pak->pak.rad.authenticator, 0, 16);
+	else
+	    memcpy(pak->pak.rad.authenticator, session->radius_data->pak_in->authenticator, 16);
 	u_char *ma = data;
 	/* RFC 3579 3.2: the value octets are zero when the HMAC is computed. */
 	memset(ma + 2, 0, 16);
@@ -143,9 +151,11 @@ static tac_pak *new_rad_pak(tac_session *session, u_char code)
 	u_int ma_len = 16;
 	HMAC(EVP_md5(), session->ctx->key->key, session->ctx->key->len, (const unsigned char *) &pak->pak.rad, len, ma, &ma_len);
 	memset(pak->pak.rad.authenticator, 0, 16);
-#endif
-	set_response_authenticator(session, &pak->pak.rad);
     }
+#endif
+
+    if (session->ctx->radius_1_1 == BISTATE_NO)
+	set_response_authenticator(session, &pak->pak.rad);
 
     return pak;
 }
@@ -1403,7 +1413,7 @@ void tac_read(struct context *ctx, int cur)
     ctx->hdroff = 0;
 }
 
-static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
+static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak, int *message_authenticator_seen __attribute__((unused)))
 {
     u_char *p = RADIUS_DATA(pak);
     u_char *e = p + RADIUS_DATA_LEN(pak);
@@ -1517,6 +1527,7 @@ static int rad_check_failed(struct context *ctx, rad_pak_hdr *pak)
 	    memcpy(message_authenticator, ma_original, 16);
 	    memcpy(pak->authenticator, authenticator_original, 16);
 	    if (!memcmp(ma_original, ma_calculated, 16)) {
+		*message_authenticator_seen = -1;
 		if (ctx->key->warn && (ctx->key->warn <= io_now.tv_sec))
 		    report(NULL, LOG_INFO_KEY, ~0, "%s uses deprecated radius key (line %d)", ctx->device_addr_ascii.txt, ctx->key->line);
 		ctx->key_fixed = BISTATE_YES;
@@ -1769,7 +1780,8 @@ void rad_read(struct context *ctx, int cur)
     }
 #endif
 
-    if (rad_check_failed(ctx, &ctx->in->pak.rad))
+    int message_authenticator_seen = 0;
+    if (rad_check_failed(ctx, &ctx->in->pak.rad, &message_authenticator_seen))
 	return;
 
 #ifdef WITH_SSL
@@ -1811,6 +1823,7 @@ void rad_read(struct context *ctx, int cur)
 	session->radius_data = mem_alloc(session->mem, sizeof(struct radius_data));
 	session->radius_data->pak_in = pak;
 	rad_set_fields(session);
+	session->radius_data->message_authenticator_seen = message_authenticator_seen;
     }
 
     switch (pak->code) {
