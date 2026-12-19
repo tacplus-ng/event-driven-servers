@@ -869,6 +869,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    return -1;
 
 	memcpy(ipkt->authenticator, opkt->authenticator, MD5_LEN);
+
 	u_char ima[16];
 	u_char *t = RADIUS_DATA(ipkt);
 	int ma_found = 0;
@@ -896,6 +897,7 @@ static int aaa_acct_radius(struct aaa *aaa, char *user, char *remoteaddr, char *
 	    HMAC(EVP_md5(), aaa->conn->key, strlen(aaa->conn->key), (u_char *) ipkt, ipkt_len, cma, &ma_len);
 	    if (memcmp(ima, cma, 16))
 		return -1;
+	    memcpy(t + 2, ima, 16);
 	}
     }
     if (ipkt->code == RADIUS_CODE_ACCOUNTING_RESPONSE) {
