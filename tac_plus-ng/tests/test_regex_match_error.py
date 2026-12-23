@@ -421,8 +421,13 @@ class PromptBeforeTheError(DaemonTestCase):
     """A prompt that the script set before the condition with the match error is not selected."""
 
     CONFIG = """
+	acl check { if (port =~ /^tty(a+)+$$/) permit }
 	user alice {
 		password login = clear pw
+	}
+	user bob {
+		password login = clear pw
+		mfa acl = check
 	}
 	ruleset {
 		rule {
@@ -439,6 +444,12 @@ class PromptBeforeTheError(DaemonTestCase):
         banner = "User Access Verification\n\n"
         self.assertEqual(self.connect().ascii_login("alice", "pw", port="tty" + BACKTRACK).prompts, [banner + "Password: "])
         self.assertEqual(self.connect().ascii_login("alice", "pw").prompts, [banner + "OTP: "])
+
+    def test_prompt_after_a_match_error_in_the_mfa_acl(self):
+        """The match error in the MFA ACL comes first; the prompt pass has its own error and selects no prompt."""
+        banner = "User Access Verification\n\n"
+        self.assertEqual(self.connect().ascii_login("bob", "pw", port="tty" + BACKTRACK).prompts, [banner + "Password: "])
+        self.assertEqual(self.connect().ascii_login("bob", "pw").prompts, [banner + "OTP: "])
 
 
 class ChpwMfaAcl(DaemonTestCase):
