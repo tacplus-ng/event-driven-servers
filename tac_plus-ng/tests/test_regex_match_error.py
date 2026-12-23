@@ -200,6 +200,11 @@ class MavisScript(DaemonTestCase):
         self.assertEqual(self.result(("debug" + BACKTRACK).encode(), script), "NAK")
         self.assertEqual(self.result(b"debugaaa", script), "ACK")
 
+    def test_auth_module_keeps_the_refused_answer(self):
+        """The auth module above does not make the refused answer a "not found" for the modules after it."""
+        script = self.SCRIPT.replace("\tmavis module = null {", "\tmavis module = auth { }\n\tmavis module = null {")
+        self.assertEqual(self.result(("debug" + BACKTRACK).encode(), script), "NAK")
+
     def test_other_users(self):
         self.assertEqual(self.result(b"alice\xff"), "ACK" if invalid_utf(self) else "NAK")
         self.assertEqual(self.result(b"debugaaa"), "NAK")
