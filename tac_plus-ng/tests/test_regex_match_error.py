@@ -411,3 +411,28 @@ class PromptPass(DaemonTestCase):
     def test_login(self):
         r = self.connect().ascii_login("alice", "pw", port="tty" + BACKTRACK)
         self.assertEqual(r.status_name, "PASS", r)
+
+
+class PromptBeforeTheError(DaemonTestCase):
+    """A prompt that the script set before the condition with the match error is not selected."""
+
+    CONFIG = """
+	user alice {
+		password login = clear pw
+	}
+	ruleset {
+		rule {
+			script {
+				message PASSWORD = "OTP: "
+				if (port =~ /^tty(a+)+$$/) permit
+				permit
+			}
+		}
+	}
+"""
+
+    def test_prompt(self):
+        banner = "User Access Verification\n\n"
+        self.assertEqual(self.connect().ascii_login("alice", "pw", port="tty" + BACKTRACK).prompts, [banner + "Password: "])
+        self.assertEqual(self.connect().ascii_login("alice", "pw").prompts, [banner + "OTP: "])
+

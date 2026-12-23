@@ -3657,9 +3657,12 @@ void eval_ruleset_prompt(tac_session *session)
 	return;
     session->flag_rule_prompt = BISTATE_YES;
     session->eval_prompt_only = BISTATE_YES;
-    // the prompt pass selects a prompt only: a regex match error in it does not decide about access
+    // the prompt pass selects a prompt only: a regex match error in it selects no prompt and does not decide about access
     int bad_backend_data = session->bad_backend_data;
+    char *password_prompt = session->password_prompt;
     eval_ruleset_prompt_r(session, session->ctx->realm, session->ctx->realm->script_realm_parent_first);
+    if (session->bad_backend_data && !bad_backend_data)
+	session->password_prompt = password_prompt;
     session->bad_backend_data = bad_backend_data;
     session->eval_prompt_only = BISTATE_NO;
 }
