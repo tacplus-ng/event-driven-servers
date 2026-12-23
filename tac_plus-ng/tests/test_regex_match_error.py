@@ -9,10 +9,11 @@ scripts and the groups module filter.
 
 import os
 import re
+import struct
 import subprocess
 
 import test_eap as eap
-from tactest import DaemonTestCase, Stub, needs_loopback_net
+from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import prefix, sanitizer_env
 
 
@@ -317,13 +318,16 @@ class EapMfaAcl(eap.EapTlsTestCase):
 """ % BACKTRACK)
 
     def test_reject(self):
+        """The Access-Reject has the EAP-Failure and the Proxy-State of the request."""
         cert = self.ca.issue("backtrack", "/CN=" + BACKTRACK)
         c = self.radius("radsecret")
-        peer = eap.EapTlsPeer(c, self.ca, BACKTRACK, cert=cert)
+        peer = eap.EapTlsPeer(c, self.ca, BACKTRACK, cert=cert, proxy_state=b"proxy-1")
         _, reply = peer.handshake_reply()
-        self.assertEqual(reply.code_name, "Access-Reject", reply)
-        resent = self.exchange_checked(c, peer.last_request)
-        self.assertEqual(resent.code_name, "Access-Reject", resent)
+        identifier = radius.eap_from_reply(peer.last_request)[1]
+        for r in (reply, self.exchange_checked(c, peer.last_request)):
+            self.assertEqual(r.code_name, "Access-Reject", r)
+            self.assertEqual(struct.unpack("!BBH", radius.eap_from_reply(r)), (radius.EAP_FAILURE, identifier, 4))
+            self.assertEqual(r.get(radius.PROXY_STATE), [b"proxy-1"])
         self.assertIn("radius eap-tls login failed (denied)", self.wait_log("authentication", BACKTRACK))
 
 
