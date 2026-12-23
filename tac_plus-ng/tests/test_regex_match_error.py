@@ -436,3 +436,31 @@ class PromptBeforeTheError(DaemonTestCase):
         self.assertEqual(self.connect().ascii_login("alice", "pw", port="tty" + BACKTRACK).prompts, [banner + "Password: "])
         self.assertEqual(self.connect().ascii_login("alice", "pw").prompts, [banner + "OTP: "])
 
+
+class ChpwMfaAcl(DaemonTestCase):
+    """A match error in the MFA ACL before a password change: the change does not go to the backend.
+
+    The default "mavis user filter" has an "if", which denies after the error; this one permits.
+    """
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	acl check { if (port =~ /^tty(a+)+$$/) permit }
+	acl all { permit }
+	mavis mfa acl = check
+	mavis user filter = all
+	user backend = mavis
+	login backend = mavis chpass
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_no_change(self):
+        stub = Stub(self.daemon)
+        stub.set(users={"alice": {"password": "old", "new_password": "new"}})
+        r = self.connect().ascii_login("alice", "", data=["old", "new", "new"], port="tty" + BACKTRACK)
+        self.assertEqual(r.status_name, "FAIL", r)
+        self.assertEqual(stub.requests(type="CHPW"), [])
+        r = self.connect().ascii_login("alice", "", data=["old", "new", "new"])
+        self.assertEqual(r.status_name, "PASS", r)
+        self.assertEqual([e["result"] for e in stub.requests(type="CHPW")], ["ACK"])
