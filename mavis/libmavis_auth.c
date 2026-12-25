@@ -44,8 +44,8 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 
     DebugIn(DEBUG_AV);
 
-    // a refused answer (a FAIL with a malformed list, see av_refuse_answer()) stays refused
-    if (in_result && !strcmp(in_result, AV_V_RESULT_FAIL) && av_lists_check(*ac) > -1) {
+    // a refused answer stays refused
+    if (av_answer_refused(*ac)) {
 	DebugOut(DEBUG_AV);
 	return MAVIS_FINAL;
     }

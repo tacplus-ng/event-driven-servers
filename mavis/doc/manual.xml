@@ -579,6 +579,10 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
         faster processing of subsequent queries for the same data. For most
         applications, it has to be loaded <emphasis>after</emphasis> the auth
         module.</para>
+        <para>The module does not keep a refused answer: a FAIL with a
+        malformed list, for example after a match error of a filter
+        <emphasis>regex</emphasis> or of a script. Thus the next request for
+        the user goes to the modules after the cache module again.</para>
         <section>
           <title>Configuration directives</title>
           <para>Available configuration directives are:</para>

@@ -17,15 +17,20 @@ from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import prefix, sanitizer_env
 
 
-def mavistest(cfg, user):
-    """The RESULT of the answer of mavistest to an FTP request of user."""
-    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), cfg, "test", "FTP", user, b"pw"],
+def mavistest_results(cfg, user, loop=1):
+    """The RESULT of each answer of mavistest to loop FTP requests of user, in one process."""
+    p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-l", str(loop), cfg, "test", "FTP", user, b"pw"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
     stderr = p.stderr.decode(errors="replace")
     assert p.returncode == 0, stderr
-    m = re.search(r"^RESULT\s+(\S+)$", stderr.split("\nOutput ", 1)[-1], re.M)
-    assert m, stderr
-    return m[1]
+    found = [re.search(r"^RESULT\s+(\S+)$", out.split("\nInput ", 1)[0], re.M) for out in stderr.split("\nOutput ")[1:]]
+    assert len(found) == loop and all(found), stderr
+    return [m[1] for m in found]
+
+
+def mavistest(cfg, user):
+    """The RESULT of the answer of mavistest to an FTP request of user."""
+    return mavistest_results(cfg, user)[0]
 
 
 def invalid_utf(test):
@@ -160,6 +165,26 @@ class GroupsFilter(DaemonTestCase):
             self.assertEqual(c.author("nobody", ["service=shell", "cmd="], authen_method=5).status_name, "PASS_ADD")
         with d.connect(source="127.0.10.1") as c:
             self.assertEqual(c.author("dave", ["service=shell", "cmd="], authen_method=5).status_name, "FAIL")
+
+    def test_cache_does_not_keep_the_refused_answer(self):
+        """The cache module between the auth module and the filter keeps no refused answer: the next request fails too."""
+        cfg = self.scratch_file("cache.cfg", """id = test {
+	regex-match-case = no
+	mavis module = auth { }
+	mavis module = cache { expire = 60 }
+	mavis module = groups { groups filter = not /^(a+)+$/ }
+	mavis module = null {
+		script in {
+			set $DBPASSWORD = pw
+			set $TACMEMBER = guest
+			if ($USER =~ /^dave$/) { set $TACMEMBER = "%s" }
+			return
+		}
+	}
+}
+""" % BACKTRACK)
+        self.assertEqual(mavistest_results(cfg, b"dave", loop=2), ["NAK", "NAK"])
+        self.assertEqual(mavistest_results(cfg, b"carol", loop=2), ["ACK", "ACK"])
 
 
 class MavisScript(DaemonTestCase):

@@ -330,7 +330,8 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
     char *r = av_get(*ac, AV_A_RESULT);
     char *d = av_get(*ac, AV_A_DBPASSWORD);
     char *o = av_get(*ac, AV_A_PASSWORD_ONESHOT);
-    if (!o && (d || (r && !strcmp(r, AV_V_RESULT_OK)))
+    // a refused answer keeps DBPASSWORD: the auth module above would accept its cached copy
+    if (!o && (d || (r && !strcmp(r, AV_V_RESULT_OK))) && !av_answer_refused(*ac)
 	&& !mcx->cache_lookup_succeeded)
 	cache_set(mcx, *ac);
     mcx->cache_lookup_succeeded = 0;
