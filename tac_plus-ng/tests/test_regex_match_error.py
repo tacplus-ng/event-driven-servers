@@ -9,22 +9,32 @@ scripts and the groups module filter.
 
 import os
 import re
+import shutil
 import struct
 import subprocess
+import tempfile
 
 import test_eap as eap
 from tactest import DaemonTestCase, Stub, needs_loopback_net, radius
 from tactest.daemon import prefix, sanitizer_env
 
 
-def mavistest_results(cfg, user, loop=1):
-    """The RESULT of each answer of mavistest to loop FTP requests of user, in one process."""
+def mavistest_outputs(cfg, user, loop=1):
+    """The dump of each answer of mavistest to loop FTP requests of user, in one process."""
     p = subprocess.run([os.path.join(prefix(), "bin", "mavistest"), "-l", str(loop), cfg, "test", "FTP", user, b"pw"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, env=sanitizer_env(), check=False)
     stderr = p.stderr.decode(errors="replace")
     assert p.returncode == 0, stderr
-    found = [re.search(r"^RESULT\s+(\S+)$", out.split("\nInput ", 1)[0], re.M) for out in stderr.split("\nOutput ")[1:]]
-    assert len(found) == loop and all(found), stderr
+    outputs = [out.split("\nInput ", 1)[0] for out in stderr.split("\nOutput ")[1:]]
+    assert len(outputs) == loop, stderr
+    return outputs
+
+
+def mavistest_results(cfg, user, loop=1):
+    """The RESULT of each answer of mavistest to loop FTP requests of user, in one process."""
+    outputs = mavistest_outputs(cfg, user, loop)
+    found = [re.search(r"^RESULT\s+(\S+)$", out, re.M) for out in outputs]
+    assert all(found), outputs
     return [m[1] for m in found]
 
 
@@ -235,6 +245,88 @@ class MavisScript(DaemonTestCase):
         self.assertEqual(self.result(b"alice\xff"), "ACK" if invalid_utf(self) else "NAK")
         self.assertEqual(self.result(b"debugaaa"), "NAK")
         self.assertEqual(self.result(b"debug"), "ACK")
+
+
+class LimitModule(DaemonTestCase):
+    """The limit module counts an answer that its own "script interim" refuses as a failed login."""
+
+    CONFIG = None
+
+    MAVISTEST = """id = test {
+	regex-match-case = no
+	mavis module = limit {
+		blacklist count = 1
+		script interim { if ($USER =~ /^debug(a+)+$/) { set $RESULT = NAK return } }
+	}
+	mavis module = null { script in { set $RESULT = ACK return } }
+}
+"""
+
+    BODY = """
+	regex-match-case = no
+	mavis module = limit {
+		blacklist count = 2
+		script interim { if ($$USER =~ /^(a+)+$$/) { set $$RESULT = NAK return } }
+	}
+""" + Stub.module(childs=(1, 1)) + """
+	acl all { permit }
+	mavis user filter = all
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	ruleset {
+		rule { script { permit } }
+	}
+"""
+
+    def test_answer_of_the_module_below(self):
+        """mavistest: the null module below answers at once."""
+        cfg = self.scratch_file("limit.cfg", self.MAVISTEST)
+        outputs = mavistest_outputs(cfg, ("debug" + BACKTRACK).encode(), loop=2)
+        self.assertEqual([re.search(r"^RESULT\s+(\S+)$", out, re.M)[1] for out in outputs], ["NAK", "NAK"])
+        self.assertNotIn("blacklisted", outputs[0])
+        self.assertIn("client ip blacklisted", outputs[1])
+        # an explicit "return" of the script stays without the count of the module
+        outputs = mavistest_outputs(cfg, b"debugaaa", loop=2)
+        self.assertEqual([re.search(r"^RESULT\s+(\S+)$", out, re.M)[1] for out in outputs], ["NAK", "NAK"])
+        self.assertNotIn("blacklisted", outputs[1])
+        self.assertEqual(mavistest_results(cfg, b"debug", loop=2), ["ACK", "ACK"])
+
+    def test_answer_of_an_external_module(self):
+        """tac_plus-ng: the external module below answers later."""
+        d = self.start_daemon(self.BODY)
+        Stub(d).set(users={"carol": {"password": "pw"}, BACKTRACK: {"password": "pw"}})
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "pw").status_name, "PASS")
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap(BACKTRACK, "pw").status_name, "FAIL")
+        # the two refused answers blacklist the address
+        with d.connect() as c:
+            self.assertEqual(c.pap("carol", "pw").status_name, "FAIL")
+
+    def test_malformed_answer_of_an_external_module(self):
+        """A malformed list refuses the answer before the script runs: the module counts it too."""
+        d = self.start_daemon(self.BODY)
+        Stub(d).set(users={"carol": {"password": "pw"}, "bob": {"password": "pw", "member": '"ops" "admins"'}})
+        for user, status in (("carol", "PASS"), ("bob", "FAIL"), ("bob", "FAIL"), ("carol", "FAIL")):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, status, user)
+
+    def test_tacauth_limit(self):
+        """tacauth_limit counts the refused login: the next login of the user does not go to the backend."""
+        directory = tempfile.mkdtemp(prefix="tacauth-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        d = self.start_daemon(self.BODY.replace("mavis module = limit {\n\t\tblacklist count = 2",
+                                                'mavis module = tacauth_limit {\n\t\tdirectory = "%s"\n'
+                                                '\t\tblacklist count = 1' % directory))
+        stub = Stub(d)
+        stub.set(users={"carol": {"password": "pw"}, BACKTRACK: {"password": "pw"}})
+        for user in (BACKTRACK, BACKTRACK, "carol"):
+            with d.connect() as c:
+                self.assertEqual(c.pap(user, "pw").status_name, "FAIL" if user == BACKTRACK else "PASS")
+        self.assertEqual([(e["user"], e["result"]) for e in stub.requests() if e["type"] == "AUTH"],
+                         [(BACKTRACK, "ACK"), ("carol", "ACK")])
 
 
 class LogFilter(DaemonTestCase):

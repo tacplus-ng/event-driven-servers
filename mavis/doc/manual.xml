@@ -1810,7 +1810,10 @@ id = ftpd {
           malformed list. Also a backend error fails, and the application,
           the scripts and the modules after it refuse the answer. This
           applies to <literal>if</literal> and
-          <literal>eval</literal>.</para>
+          <literal>eval</literal>. In <literal>script interim</literal>,
+          the module itself then processes the refused answer, as without
+          the script. For example, the <emphasis>limit</emphasis> module
+          counts it as a failed login.</para>
         </listitem>
         <listitem>
           <para>
