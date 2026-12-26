@@ -103,13 +103,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 struct common_data common_data = { 0 };
 
 #ifdef WITH_PCRE2
-// PCRE2_MATCH_INVALID_UTF: a byte that is not UTF-8 matches no pattern item, and the match goes on; 10.34 and 10.35 can miss
-// a caseless match with it (PCRE2 ChangeLog 10.36, item 13)
-#if defined(PCRE2_MATCH_INVALID_UTF) && (PCRE2_MAJOR > 10 || (PCRE2_MAJOR == 10 && PCRE2_MINOR >= 36))
-#define REGEX_PCRE_FLAGS_CASELESS (PCRE2_CASELESS | PCRE2_UTF | PCRE2_MATCH_INVALID_UTF)
-#else
+// no PCRE2_MATCH_INVALID_UTF: with it, "." and [^...] do not match a byte that is not UTF-8, so a deny regex can miss
 #define REGEX_PCRE_FLAGS_CASELESS (PCRE2_CASELESS | PCRE2_UTF)
-#endif
 #endif
 
 void init_common_data(void)

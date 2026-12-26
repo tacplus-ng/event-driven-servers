@@ -1,10 +1,9 @@
 """A PCRE2 regex and a value that is not UTF-8, or a match that stops with an error.
 
 A value with a byte that is not UTF-8 (a NAS sends bytes) made pcre2_match() stop with an error. The
-condition took the error as "no match", so a deny rule did not stop the command. Now a byte that is not
-UTF-8 matches no pattern item and the match goes on (PCRE2_MATCH_INVALID_UTF, PCRE2 10.36 and later).
-Another match error (for example the match limit) makes the request fail, in tac_plus-ng scripts, MAVIS
-scripts and the groups module filter.
+condition took the error as "no match", so a deny rule did not stop the command. Now a match error (a
+byte that is not UTF-8, or for example the match limit) makes the request fail, in tac_plus-ng scripts,
+MAVIS scripts and the groups module filter.
 """
 
 import os
@@ -43,19 +42,11 @@ def mavistest(cfg, user):
     return mavistest_results(cfg, user)[0]
 
 
-def invalid_utf(test):
-    """True if the build compiles with PCRE2_MATCH_INVALID_UTF (PCRE2 10.36 and later, see mavis/mavis_parse.c).
-
-    Without it, a byte that is not UTF-8 stops the match with an error, and the request fails.
-    """
-    cfg = test.scratch_file("probe.cfg", "id = test {\n\tregex-match-case = no\n\tmavis module = null {\n"
-                            "\t\tscript in { if ($USER =~ /^x/) { set $RESULT = ACK return } set $RESULT = NFD return }\n"
-                            "\t}\n}\n")
-    return mavistest(cfg, b"x\xff") == "ACK"
-
 # (a+)+$ backtracks without end on a long run of "a" with another character after it: pcre2_match()
 # stops at the match limit
 BACKTRACK = "a" * 40 + "!"
+
+CALLED_STATION_ID = 30
 
 # "regex-match-case = no" compiles the regexes with PCRE2_UTF
 POLICY = """
@@ -68,6 +59,7 @@ POLICY = """
 					deny
 				}
 				if (cmd =~ /^reload/) deny
+				if (cmd =~ /^copy .* tftp:/) deny
 				if (cmd =~ "^write") deny
 				if (cmd =~ /^debug (a+)+$$/) deny
 				permit
@@ -104,9 +96,15 @@ class Command(DaemonTestCase):
         self.assertEqual(self.author("cmd=reload", b"cmd-arg=\xff"), "FAIL")
         self.assertEqual(self.author("cmd=RELOAD", b"cmd-arg=caf\xe9"), "FAIL")
 
+    def test_deny_regex_across_a_byte_that_is_not_utf8(self):
+        """The "." of the deny regex must not stop at the byte: the request fails."""
+        self.assertEqual(self.author("cmd=copy", b"cmd-arg=\xff", "cmd-arg=tftp:"), "FAIL")
+        self.assertEqual(self.author("cmd=copy", "cmd-arg=running", "cmd-arg=tftp:"), "FAIL")
+        self.assertEqual(self.author("cmd=copy", "cmd-arg=running", "cmd-arg=flash:"), "PASS_ADD")
+
     def test_permit_regex_and_a_byte_that_is_not_utf8(self):
-        expected = "PASS_ADD" if invalid_utf(self) else "FAIL"
-        self.assertEqual(self.author("cmd=show", b"cmd-arg=ver\xff", user="bob"), expected)
+        """The permit regex cannot decide either: the request fails."""
+        self.assertEqual(self.author("cmd=show", b"cmd-arg=ver\xff", user="bob"), "FAIL")
         self.assertEqual(self.author("cmd=show", b"cmd-arg=\xff", user="bob"), "FAIL")
 
     def test_posix_deny_regex_and_a_byte_that_is_not_utf8(self):
@@ -196,6 +194,28 @@ class GroupsFilter(DaemonTestCase):
         self.assertEqual(mavistest_results(cfg, b"dave", loop=2), ["NAK", "NAK"])
         self.assertEqual(mavistest_results(cfg, b"carol", loop=2), ["ACK", "ACK"])
 
+    def test_byte_that_is_not_utf8(self):
+        """The "." of the filter must not stop at the byte: the answer fails.
+
+        The script compiles without PCRE2_UTF ("regex-match-case = yes"), so it can copy the user name to TACMEMBER.
+        """
+        cfg = self.scratch_file("bytes.cfg", """id = test {
+	regex-match-case = no
+	mavis module = groups { groups filter = not /^adm.*x$/ }
+	regex-match-case = yes
+	mavis module = null {
+		script in {
+			if ($USER =~ /^(.*)$/) { set $TACMEMBER = "\\"$1\\"" }
+			set $RESULT = ACK
+			return
+		}
+	}
+}
+""")
+        self.assertEqual(mavistest_results(cfg, b"adm\xffx"), ["NAK"])
+        self.assertEqual(mavistest_results(cfg, b"guest"), ["ACK"])
+        self.assertIsNone(re.search(r"^TACMEMBER\s.*admx", mavistest_outputs(cfg, b"admx")[0], re.M))
+
 
 class MavisScript(DaemonTestCase):
     """A MAVIS script: mavistest gives one request to the modules, without a daemon."""
@@ -207,6 +227,10 @@ class MavisScript(DaemonTestCase):
 	mavis module = null {
 		script in {
 			if ($USER =~ /^blocked/) {
+				set $RESULT = NAK
+				return
+			}
+			if ($USER =~ /^ops.*-ro$/) {
 				set $RESULT = NAK
 				return
 			}
@@ -226,6 +250,9 @@ class MavisScript(DaemonTestCase):
 
     def test_byte_that_is_not_utf8(self):
         self.assertEqual(self.result(b"blocked\xff"), "NAK")
+        self.assertEqual(self.result(b"ops\xff-ro"), "NAK")
+        self.assertEqual(self.result(b"ops-ro"), "NAK")
+        self.assertEqual(self.result(b"alice\xff"), "NAK")
 
     def test_match_error_fails_the_request(self):
         self.assertEqual(self.result(("debug" + BACKTRACK).encode()), "NAK")
@@ -242,7 +269,7 @@ class MavisScript(DaemonTestCase):
         self.assertEqual(self.result(("debug" + BACKTRACK).encode(), script), "NAK")
 
     def test_other_users(self):
-        self.assertEqual(self.result(b"alice\xff"), "ACK" if invalid_utf(self) else "NAK")
+        self.assertEqual(self.result(b"alice"), "ACK")
         self.assertEqual(self.result(b"debugaaa"), "NAK")
         self.assertEqual(self.result(b"debug"), "ACK")
 
@@ -485,6 +512,82 @@ class RadiusMfaAcl(DaemonTestCase):
         self.assertEqual(r.code_name, "Access-Reject", r)
         line = [l for l in self.wait_log("authentication", BACKTRACK).splitlines() if BACKTRACK in l]
         self.assertIn("\tradius pap login failed (denied)\t", line[0])
+
+
+@needs_loopback_net
+class RadiusDenyRegex(DaemonTestCase):
+    """RADIUS PAP and a deny regex with ".*" on an attribute with a byte that is not UTF-8: Access-Reject."""
+
+    UDP = True
+    CONFIG = """
+	regex-match-case = no
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = radsecret
+	}
+	user bob {
+		password login = clear pw
+		password pap = login
+	}
+	profile rad { script { permit } }
+	ruleset {
+		rule { script { if (radius[Called-Station-Id] =~ /^lab .* gw$$/) deny  profile = rad permit } }
+	}
+""" % eap.DICTIONARY
+
+    def access(self, called):
+        c = self.radius("radsecret", source="127.0.0.6")
+        return c.access_request("bob", "pw", [(CALLED_STATION_ID, called)], message_authenticator=True).code_name
+
+    def test_reject(self):
+        self.assertEqual(self.access(b"lab \xff gw"), "Access-Reject")
+        self.assertEqual(self.access(b"lab \xff"), "Access-Reject")
+        self.assertEqual(self.access("lab core gw"), "Access-Reject")
+        self.assertEqual(self.access("office"), "Access-Accept")
+
+
+@needs_loopback_net
+class RewriteUser(DaemonTestCase):
+    """A rewrite profile cannot match a user name with a byte that is not UTF-8: the name stays as it is."""
+
+    CONFIG = """
+	regex-match-case = no
+	rewrite corp { rewrite /^([a-z]+)@corp$$/ $$1 }
+	device rewriting {
+		address = 127.0.0.62
+		key = tactest
+		script { rewrite user = corp }
+	}
+	user alice { password login = clear pw password pap = login }
+	ruleset { rule { script { permit } } }
+"""
+
+    def test_login(self):
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice@corp", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"alice@corp\xff", "pw").status_name, "FAIL")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"alice\xff", "pw").status_name, "FAIL")
+
+
+class LogRewrite(DaemonTestCase):
+    """The log line shows a byte that is not UTF-8 as an octal escape: a log rewrite gets no match error."""
+
+    CONFIG = """
+	regex-match-case = no
+	rewrite sanitize { rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***" }
+	log masked { destination = "$tmp/masked.log" rewrite = sanitize }
+	authorization log = masked
+	user alice { password login = clear pw }
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+"""
+
+    def test_secret_is_masked(self):
+        args = ["service=shell", "cmd=username", b"cmd-arg=\xff", "cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2"]
+        self.assertEqual(self.connect().author("alice", args).status_name, "PASS_ADD")
+        log = self.wait_log("masked", "\tusername \\377 secret 0 ***\n")
+        self.assertNotIn("hunter2", log)
 
 
 class MfaUserFilter(DaemonTestCase):
