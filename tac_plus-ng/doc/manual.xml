@@ -4263,7 +4263,7 @@ device ... {
     script { rewrite user = rewriteRule }
     ...
 }</screen>
-      <para>If a rewrite expression stops with an error, the profile cannot rewrite the user name: the script denies at once, and the request fails. tac_plus-ng sends no MAVIS request for the user name that the profile did not rewrite, also if the rewrite is in an ACL, and an ERROR reply becomes a FAIL. In a log <literal>filter</literal>, a rewrite error decides only about the log line: the request keeps its result. A log filter that does not change the user name leaves <literal>user.original</literal> as it was. For example, with <literal>regex-match-case = no</literal>, the match stops with an error at a user name with a byte that is not part of a UTF-8 character. tac_plus-ng logs the error.</para>
+      <para>If a rewrite expression stops with an error, the profile cannot rewrite the user name: the script denies at once, and the request fails. An accounting request keeps its reply. tac_plus-ng sends no MAVIS request for the user name that the profile did not rewrite, also if the rewrite is in an ACL, and an ERROR reply becomes a FAIL. In a log <literal>filter</literal>, a rewrite error decides only about the log line: the request keeps its result. A log filter that does not change the user name leaves <literal>user.original</literal> as it was. For example, with <literal>regex-match-case = no</literal>, the match stops with an error at a user name with a byte that is not part of a UTF-8 character. tac_plus-ng logs the error.</para>
       <para>You can limit the usage of a rewritten-to user with the <literal>rewritten-only</literal> directive, e.g.:</para>
       <screen xml:space="preserve">
     rewrite rewriteRule {
