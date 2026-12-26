@@ -2200,10 +2200,11 @@ static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
 
 #define REWRITE_LOG_RESULT_MAX (64 * LOG_LINE_MAX)	// a larger rewrite result is an error
 
-// a copy of s cut to LOG_LINE_MAX bytes before a UTF-8 character; the line feed at the end of line stays
-static char *cut_log_line(mem_t *mem, char *s, size_t s_len, int lf, size_t *len)
+// a copy of s cut to LOG_LINE_MAX bytes before a UTF-8 character; the line feed at the end of s stays
+static char *cut_log_line(mem_t *mem, char *s, size_t s_len, size_t *len)
 {
     if (s_len > LOG_LINE_MAX) {
+	int lf = s[s_len - 1] == '\n';
 	s_len = LOG_LINE_MAX - lf;
 	for (int i = 0; i < 3 && s_len > 0 && ((u_char) s[s_len] & 0xC0) == 0x80; i++)
 	    s_len--;
@@ -2260,7 +2261,7 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	    if (outlen < 1)
 		*len = 0;
 	    else {
-		out = cut_log_line(mem, (char *) outbuf, outlen, nl, len);
+		out = cut_log_line(mem, (char *) outbuf, outlen, len);
 		report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting log string to '%s'", out);
 	    }
 	}
@@ -2270,10 +2271,8 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	    return out;
 	e = e->next;
     }
-    if (escaped) {		// no expression matched the line with escapes
-	size_t in_len = strlen(in);
-	return cut_log_line(mem, in, in_len, in_len && in[in_len - 1] == '\n', len);
-    }
+    if (escaped)		// no expression matched the line with escapes
+	return cut_log_line(mem, in, strlen(in), len);
     return in;
 }
 #endif

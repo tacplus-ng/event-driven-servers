@@ -529,6 +529,7 @@ class RadiusMfaAcl(DaemonTestCase):
 
 
 @needs_loopback_net
+@needs_loopback_net
 class RadiusDenyRegex(DaemonTestCase):
     """RADIUS PAP and a deny regex with ".*" on an attribute with a byte that is not UTF-8: Access-Reject."""
 
@@ -562,6 +563,7 @@ class RadiusDenyRegex(DaemonTestCase):
         self.assertEqual(self.access("office"), "Access-Accept")
 
 
+@needs_loopback_net
 class RadiusLogRewriteError(DaemonTestCase):
     """A log rewrite error of a RADIUS request names the device address of the other log lines (NAS-IP-Address)."""
 
@@ -612,6 +614,7 @@ class LogRewrite(DaemonTestCase):
 		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
 		rewrite /token=\\S+ (.* end)/ "token=*** $$1"
 	}
+	rewrite eol { rewrite /(dup .*) (secret) (\\w+)$$/ "$$1$$1$$1 $$2 ***\\n" }
 	log masked {
 		destination = "$tmp/masked.log"
 		rewrite = sanitize
@@ -623,8 +626,15 @@ class LogRewrite(DaemonTestCase):
 		authorization format = "$${user} $${cmd}\\n"
 		postfix = ""
 	}
+	log masked_eol {
+		destination = "$tmp/masked_eol.log"
+		rewrite = eol
+		authorization format = "$${user} $${cmd}"
+		postfix = ""
+	}
 	authorization log = masked
 	authorization log = masked_lf
+	authorization log = masked_eol
 	authentication log = masked
 	profile shell { script { permit } }
 	ruleset { rule { script { profile = shell permit } } }
@@ -671,8 +681,11 @@ class LogRewrite(DaemonTestCase):
         self.assertNotIn("log rewrite error", line)
         # with the line feed in the format (no postfix), the cut keeps it, and the next record starts a line
         self.assertNotIn("hunter2", self.line("masked_lf", "alice username dup " + "z" * 200))
+        # the same for a line feed from the replacement (no line feed in the format, no postfix)
+        self.assertNotIn("hunter2", self.line("masked_eol", "alice username dup " + "z" * 200))
         self.author("cmd-arg=next")
         self.assertNotIn("dup", self.line("masked_lf", "alice username next\n"))
+        self.assertNotIn("dup", self.line("masked_eol", "alice username next"))
 
     def test_result_cut_at_a_character_boundary(self):
         """A rewrite result larger than a log line is cut before a UTF-8 character, not in it."""
