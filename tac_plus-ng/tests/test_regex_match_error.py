@@ -620,7 +620,10 @@ class LogRewrite(DaemonTestCase):
 		rewrite /(dup .*) (secret) (\\w+)/ "$$1$$1$$1 $$2 ***"
 		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
 		rewrite /token=\\S+ (.* end)/ "token=*** $$1"
+		rewrite /\\[(a|b)+\\n?\\]/ "[jit ok]"
 	}
+	rewrite one { rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***" }
+	rewrite big { rewrite /(?s)^.*\\[big (x+).*$$/ "%s" }
 	rewrite eol {
 		rewrite /debug (a+)+$$/ x
 		rewrite /(dup .*) (secret) (\\w+)$$/ "$$1$$1$$1 $$2 ***\\n"
@@ -628,6 +631,16 @@ class LogRewrite(DaemonTestCase):
 	log masked {
 		destination = "$tmp/masked.log"
 		rewrite = sanitize
+		authentication format = "AUTH $${user} [$${umessage}]"
+	}
+	log masked_one {
+		destination = "$tmp/masked_one.log"
+		rewrite = one
+		authentication format = "AUTH $${user} [$${umessage}]"
+	}
+	log masked_big {
+		destination = "$tmp/masked_big.log"
+		rewrite = big
 		authentication format = "AUTH $${user} [$${umessage}]"
 	}
 	log masked_lf {
@@ -646,9 +659,11 @@ class LogRewrite(DaemonTestCase):
 	authorization log = masked_lf
 	authorization log = masked_eol
 	authentication log = masked
+	authentication log = masked_one
+	authentication log = masked_big
 	profile shell { script { permit } }
 	ruleset { rule { script { profile = shell permit } } }
-"""
+""" % ("$$1" * 128)
 
     def setUp(self):
         super().setUp()
@@ -743,6 +758,28 @@ class LogRewrite(DaemonTestCase):
         self.stub.set(users={"alice": {"password": "pw"}}, message="token=hunter2 " + "\udcff" * 2100 + " end")
         self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
         self.line("masked", r"AUTH alice [token=*** \377\377")
+
+    def test_escaped_line_with_one_expression(self):
+        """After the escapes, the expression that stopped at the byte runs again, not the next one."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="secret 3 hunter2 \udcff")
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        self.assertNotIn("hunter2", self.line("masked_one", r"AUTH alice [secret 3 *** \377"))
+
+    def test_jit_stack_limit(self):
+        """A match that stops at the JIT stack limit runs again without the JIT."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="a" * 4000)
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        self.line("masked", "AUTH alice [jit ok]")
+
+    def test_largest_result(self):
+        """A rewrite result of 512000 bytes is cut to a log line; a larger one gives the fixed text."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="big " + "x" * 4000)
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        self.assertNotIn("log rewrite error", self.line("masked_big", "x" * 7000))
+        self.stub.set(users={"alice": {"password": "pw"}}, message="big " + "x" * 4001)
+        s = self.connect().session()
+        self.assertEqual(s.ascii_login("alice", "pw").status_name, "PASS")
+        self.line("masked_big", "(log rewrite error: device 127.0.0.1 session %.8x)" % s.session_id)
 
     def test_escaped_line_without_a_match(self):
         """A line with escapes that no expression changes is cut to a log line too."""
@@ -893,6 +930,33 @@ class RewriteUserInLogFilterKeepsOriginal(DaemonTestCase):
         Stub(self.daemon).set(users={BACKTRACK: {"password": "pw"}})
         s = self.connect().session()
         self.assertEqual(s.start(user=BACKTRACK).status_name, "GETPASS")
+        self.assertEqual(s.cont("wrong").status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "PASS")
+
+
+class RewriteUserInLogFilterNoMatch(DaemonTestCase):
+    """A user rewrite in a log filter that does not change the name does not set user.original for the next attempt."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis
+	password max-attempts = 2
+	acl first { if (user.original == "carol") deny permit }
+	mavis user filter = first
+	rewrite nomatch { rewrite /^zzz$$/ x }
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { rewrite user = nomatch permit }
+	}
+	authentication log = filtered
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+"""
+
+    def test_second_attempt(self):
+        Stub(self.daemon).set(users={"carol": {"password": "pw"}})
+        s = self.connect().session()
+        self.assertEqual(s.start(user="carol").status_name, "GETPASS")
         self.assertEqual(s.cont("wrong").status_name, "GETPASS")
         self.assertEqual(s.cont("pw").status_name, "PASS")
 

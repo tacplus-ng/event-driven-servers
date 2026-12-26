@@ -2186,7 +2186,7 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 }
 
 #ifdef WITH_PCRE2
-#define REWRITE_LOG_RESULT_MAX (64 * LOG_LINE_MAX)	// a larger rewrite result is an error
+#define REWRITE_LOG_RESULT_MAX (64 * LOG_LINE_MAX)	// a larger rewrite result is an error (PCRE2 adds 1 byte for the NUL)
 
 // a copy of s cut to LOG_LINE_MAX bytes before a UTF-8 character; the line feed at the end of s stays
 static char *cut_log_line(mem_t *mem, char *s, size_t s_len, size_t *len)
@@ -2216,7 +2216,7 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	PCRE2_UCHAR sbuf[LOG_LINE_MAX], *outbuf = sbuf;
 	PCRE2_SIZE outlen = sizeof(sbuf);
 	int rc = mypcre2_substitute(e->code, (PCRE2_SPTR) in, *len, options, e->replacement, outbuf, &outlen);
-	if (rc == PCRE2_ERROR_NOMEMORY && outlen <= REWRITE_LOG_RESULT_MAX) {	// outlen is the size that the result needs
+	if (rc == PCRE2_ERROR_NOMEMORY && outlen > sizeof(sbuf) && outlen <= REWRITE_LOG_RESULT_MAX + 1) {	// outlen is the size that the result needs
 	    outbuf = malloc(outlen);
 	    rc = outbuf ? mypcre2_substitute(e->code, (PCRE2_SPTR) in, *len, options, e->replacement, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
 	}
@@ -2271,10 +2271,11 @@ static int log_filter_drops(tac_session *session, struct mavis_action *filter)
 	return 0;
     int bad_backend_data = session->bad_backend_data, username_rewrite_error = session->username_rewrite_error;
     str_t username_orig = session->username_orig;
+    char *username = session->username.txt;
     session->bad_backend_data = 0;
     session->username_rewrite_error = 0;
     int drop = tac_script_eval_r(session, filter, S_realm) == S_deny && !session->bad_backend_data;
-    if (session->username_rewrite_error)	// a failed rewrite in the filter leaves user.original as it was
+    if (session->username.txt == username)	// a filter that did not change the user name leaves user.original as it was
 	session->username_orig = username_orig;
     session->bad_backend_data = bad_backend_data;
     session->username_rewrite_error = username_rewrite_error;
