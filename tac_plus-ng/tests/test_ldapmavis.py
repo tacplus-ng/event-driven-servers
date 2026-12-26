@@ -79,7 +79,8 @@ WIDE = 2000                 # groups of one user, above the 1024 of the old fixe
 WIDE_REPLY_TIMEOUT = 120.0  # the login of the user with WIDE groups: WIDE + 1 groupOfNames searches, and others
 LDAP_WAIT = "25"            # LDAP_CONNECT_TIMEOUT (ldap3: also the wait for each answer) for the tests with long waits
 FAIL_CPU = 4.0 if LINUX else 5.0  # a FAIL reply has a 1 s delay without CPU time; off Linux, the wait of the old test
-WIDE_SLAPD_CPU = 10.0       # slapd uses about 2.5 s of CPU time for them
+# the wide login: a search for the user, one for its groups, one for the groups of each group, and a few more
+WIDE_SEARCHES = WIDE + 16
 SLAPD_CPU = 5.0             # the CPU time of slapd for the other logins of a test
 FALLBACK_PERIOD = 60        # the default "authentication fallback period"
 # the external module starts a back-end process when all are busy (up to 20): about 0.4 s of CPU time for ldap3
@@ -1629,6 +1630,26 @@ class LdapHarness:
             used = cpu_seconds(slapd.proc.pid) - before
             self.assertLess(used, budget, "slapd used %.2f s of CPU time" % used)
 
+    @contextlib.contextmanager
+    def slapd_searches(self, slapd, searches, entries):
+        """slapd starts at most searches searches and sends at most entries entries in the block, from its log."""
+        offset = os.path.getsize(slapd.log)
+        yield
+        deadline = time.monotonic() + 30    # slapd writes the RESULT line after it sends the result
+        while True:
+            text = slapd.log_after(offset)
+            started = set(re.findall(r"\bconn=(\d+) op=(\d+) SRCH base=", text))
+            results = {(c, o): int(n) for c, o, n in
+                       re.findall(r"\bconn=(\d+) op=(\d+) SEARCH RESULT .*\bnentries=(\d+) ", text)}
+            if started and started <= results.keys() or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertTrue(started, "slapd started no search")
+        self.assertFalse(started - results.keys(), "(conn, op) of searches without a result in the slapd log")
+        self.assertLessEqual(len(started), searches, "slapd started %d searches" % len(started))
+        sent = sum(results[op] for op in started)
+        self.assertLessEqual(sent, entries, "slapd sent %d entries" % sent)
+
     def wrong_password(self, slapd, d, user):
         """The reply to a PAP login of user with a wrong password; slapd_cpu(), cpu_bound_connection().
 
@@ -2142,9 +2163,10 @@ member: cn=xylophone,ou=groups,$base
         ldif = "".join(f"\ndn: cn=wide-{i},ou=groups,{BASE}\nobjectClass: groupOfNames\ncn: wide-{i}\n"
                        f"member: uid=wide,ou=people,{BASE}\n" for i in range(WIDE))
         slapd, d = self.start(ldif=person("wide") + ldif, LDAP_SIZELIMIT=str(2 * WIDE), LDAP_CONNECT_TIMEOUT=LDAP_WAIT)
-        # under load, the reply takes much longer than the CPU time of slapd and the daemon; off Linux, 30 s
+        # under load, the reply takes much longer than the CPU time of the daemon; off Linux, 30 s
         connection = cpu_bound_connection(d, timeout=WIDE_REPLY_TIMEOUT) if LINUX else d.connect(timeout=30.0)
-        with self.slapd_cpu(slapd, WIDE_SLAPD_CPU), connection as c:
+        # the work of slapd, not its CPU time: the searches have no index, and their CPU time grows with the load
+        with self.slapd_searches(slapd, WIDE_SEARCHES, WIDE_SEARCHES), connection as c:
             r = c.ascii_login("wide", "widepw")
         self.assertEqual((r.status_name, r.server_msg), ("PASS", "wide\n"), r)
 
