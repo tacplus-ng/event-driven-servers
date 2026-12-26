@@ -3545,6 +3545,133 @@ class EapTlsMavisCache(EapTlsTestCase):
         self.assert_eap_failure(peer)
 
 
+class EapTlsBackendAcl(EapTlsTestCase):
+    """EAP-TLS looks up configured users only: the backend ACL does not run, and its rewrite does not apply."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy(users="""
+\tuser other-user {
+\t\tprofile = eap-profile
+\t}
+""") + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+\trewrite to-other {
+\t\trewrite /^cert-user/ other-user
+\t}
+\tacl rewriting { rewrite user = to-other permit }
+\tmavis backend acl = rewriting
+"""
+
+    def test_backend_acl_does_not_rewrite_the_certificate_user(self):
+        cert = self.ca.issue("cert-user", "/CN=cert-user")
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=cert)
+        self.assert_eap_failure(peer)
+        self.assertEqual(Stub(self.daemon).requests(), [])
+
+
+class EapTlsCachedDaclVersion(EapTlsTestCase):
+    """EAP-TLS selects no module: ${dacl:...} in the profile uses the nearest module, which no backend ACL guards."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy(users="""
+\tprofile dacl-profile {
+\t\tscript {
+\t\t\tset radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=$${dacl:demoacl}"
+\t\t\tpermit
+\t\t}
+\t}
+\tuser cert-user {
+\t\tprofile = dacl-profile
+\t}
+""") + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+"""
+
+    def test_profile_gets_the_version_of_the_cached_dacl(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+        event = b"aaa:event=acl-download"
+        r = self.radius("radsecret").access_request(
+            "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+            attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", VID_CISCO, CISCO_AVPAIR, len(event) + 2) + event)])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        reply = peer.last_reply
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.assertIn(b"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-0000002a", cisco_avpairs(reply))
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("DACL", "demoacl")])
+
+
+class EapTlsCachedDaclBehindABackendAcl(EapTlsTestCase):
+    """EAP-TLS selects no module: behind a backend ACL, ${dacl:...} in the profile does not use a cached dACL."""
+
+    POLICY = EapTlsCachedDaclVersion.POLICY + """
+\tacl all { permit }
+\tmavis backend acl = all
+"""
+
+    def test_profile_does_not_get_the_version_of_the_cached_dacl(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+        event = b"aaa:event=acl-download"
+        r = self.radius("radsecret").access_request(
+            "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+            attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", VID_CISCO, CISCO_AVPAIR, len(event) + 2) + event)])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        self.assertIn(b"deny ip any any", b"".join(cisco_avpairs(r)))
+        peer = EapTlsPeer(self.radius("radsecret"), self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        reply = peer.last_reply
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        versions = [re.fullmatch(rb"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-([0-9a-f]{8})", v) for v in cisco_avpairs(reply)]
+        versions = [int(m.group(1), 16) for m in versions if m]
+        self.assertEqual(len(versions), 1, cisco_avpairs(reply))
+        self.assertAlmostEqual(versions[0], time.time(), delta=60, msg="not the current time")
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("DACL", "demoacl")])
+
+
+class EapTlsCachedDaclOfTheParentModule(EapTlsTestCase):
+    """EAP-TLS in a child realm without a module: ${dacl:...} uses the module of the parent realm, which no backend ACL guards."""
+
+    POLICY = Stub.module(childs=(1, 1)) + eap_policy() + """
+\tuser backend = mavis
+\tmavis cache timeout = 120
+\trealm child {
+\t\teap {
+\t\t\teap-method = tls
+\t\t}
+\t\tuser backend = mavis
+\t\tmavis cache timeout = 120
+\t\tprofile dacl-profile {
+\t\t\tscript {
+\t\t\t\tset radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=$${dacl:demoacl}"
+\t\t\t\tpermit
+\t\t\t}
+\t\t}
+\t\tuser cert-user {
+\t\t\tprofile = dacl-profile
+\t\t}
+\t}
+"""
+    LISTEN = {"child": "protocol = UDP realm = child"}
+
+    def test_profile_gets_the_version_of_the_cached_dacl(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+        event = b"aaa:event=acl-download"
+        r = self.radius("radsecret", listener="child").access_request(
+            "#ACSACL#demoacl-00000000", "", message_authenticator=True,
+            attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", VID_CISCO, CISCO_AVPAIR, len(event) + 2) + event)])
+        self.assertEqual(r.code_name, "Access-Accept", r)
+        peer = EapTlsPeer(self.radius("radsecret", listener="child"), self.ca, "cert-user", cert=self.client_cert)
+        peer.handshake()
+        reply = peer.last_reply
+        self.assertEqual(reply.code_name, "Access-Accept", reply)
+        self.assertIn(b"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-0000002a", cisco_avpairs(reply))
+        self.assertEqual([(e["type"], e["user"], e["realm"]) for e in stub.requests()], [("DACL", "demoacl", "child")])
+
+
 class EapTlsProfileStateStripped(EapTlsTestCase):
     """A profile-added State must not appear in an Access-Accept (only Access-Challenge)."""
 

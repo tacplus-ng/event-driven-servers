@@ -297,8 +297,9 @@ static void do_author(tac_session *session)
 	return;
 
     if (!session->user && session->username.len) {
-	session->rewritten_before_lookup = session->username_rewritten;
 	session->user = lookup_user(session);
+	// also a rewrite of the backend ACL in the lookup, not a later rewrite of the device script or the ruleset
+	session->rewritten_before_lookup = session->username_rewritten;
 	hold_session_user(session);
 	if (session->user) {
 	    session->debug |= session->user->debug;

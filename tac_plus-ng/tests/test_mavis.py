@@ -56,7 +56,7 @@ from tactest import (GROUP_DB, LINUX, SOURCE, DaemonTestCase, Stub, Syslog, conc
                      syslog_outside, tacacs)
 from tactest.daemon import alive as daemon_alive, parse_only, sanitizer_env, sanitizers, scratch_dir
 from test_radius import DICTIONARY, NAS, SECRET
-from test_radius_callcheck import MAB_USER, mab
+from test_radius_callcheck import CACHE_PERIOD, MAB_USER, TUNNEL_PRIVATE_GROUP_ID, mab, wait_until_expired
 from test_random import mschapv2_request
 
 BACKEND = """
@@ -4286,10 +4286,10 @@ RADIUS_NAS = """
 """ % (os.path.join(SOURCE, "tac_plus-ng", "sample", "radius-dict.cfg"), DACL_NAS, DACL_SECRET)
 
 
-def download_dacl_at(test, listener):
-    """A dACL download of demoacl from DACL_NAS; the code and the Cisco AV pairs of the answer."""
+def download_dacl_at(test, listener, source=DACL_NAS, daemon=None):
+    """A dACL download of demoacl from source; the code and the Cisco AV pairs of the answer."""
     event = b"aaa:event=acl-download"
-    r = test.radius(DACL_SECRET, listener=listener, source=DACL_NAS).access_request(
+    r = test.radius(DACL_SECRET, daemon=daemon, listener=listener, source=source).access_request(
         "#ACSACL#demoacl-00000000", "", message_authenticator=True,
         attributes=[(VENDOR_SPECIFIC, struct.pack("!IBB", CISCO_VENDOR, 1, len(event) + 2) + event)])
     return r.code_name, b"".join(r.get(VENDOR_SPECIFIC) or [])
@@ -4394,6 +4394,1323 @@ class HostLookupWithoutBackendAcl(DaemonTestCase):
         with self.daemon.connect(source="127.0.0.6", key="hostkey") as c:
             self.assertEqual(c.pap("alice", "alicepw").status_name, "PASS")
         self.assertEqual([e["result"] for e in stub.requests(type="HOST")], ["ACK"])
+
+
+OTHER = "127.0.0.77"
+
+
+@needs_loopback_net
+class CachedUserOfTheSelectedModule(DaemonTestCase):
+    """A cached MAVIS user answers only for the module that "mavis backend acl" selects for the session."""
+
+    CONFIG = None
+    OTHER_DEVICE = "\tdevice other {\n\t\taddress = %s\n\t\tkey = $key\n\t}\n" % OTHER
+
+    def pap(self, d, password, source="127.0.0.1", listener=None):
+        with d.connect(source=source, listener=listener) as c:
+            return c.pap("alice", password).status_name
+
+    def denied_device_daemon(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + f"""
+\tprofile any {{
+\t\tscript {{ if (service == shell) {{ set priv-lvl = 1 }} permit }}
+\t}}
+\truleset {{
+\t\trule {{ script {{ profile = any permit }} }}
+\t}}
+\tinclude = "{DICTIONARY}"
+\tdevice radius-nas {{
+\t\taddress = {NAS}
+\t\tkey = $key
+\t\tradius.key = {SECRET}
+\t}}
+\tdevice other {{
+\t\taddress = {OTHER}
+\t\tkey = $key
+\t\tradius.key = {SECRET}
+\t}}
+\tacl not-other {{ if (device == other) deny permit }}
+\tmavis backend acl = not-other
+\tuser bob {{
+\t\tpassword login = clear bpw
+\t\tpassword pap = login
+\t}}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        # the profile of the answer has the CHAP password
+        stub.set(users={"alice": {"password": "apw", "profile": "{ password chap = clear apw }"}})
+        return d, stub
+
+    def test_denied_device_gets_no_user_without_a_cache_entry(self):
+        d, stub = self.denied_device_daemon()
+        self.assertEqual(self.pap(d, "apw", OTHER), "FAIL")
+        self.assertEqual(stub.requests(), [])
+
+    def test_denied_device_does_not_get_the_cached_user(self):
+        d, stub = self.denied_device_daemon()
+        self.assertEqual(self.pap(d, "apw"), "PASS")
+        attempts = {
+            "pap": lambda c: c.pap("alice", "apw"),
+            "chap": lambda c: c.chap("alice", "apw"),
+            "author": lambda c: c.author("alice", ["service=shell", "cmd="]),
+        }
+        for name, attempt in attempts.items():
+            with self.subTest(request=name), d.connect(source=OTHER) as c:
+                self.assertEqual(attempt(c).status_name, "FAIL", "the ACL denies the module, the cache answers")
+        # the permitted device still uses the cache entry
+        expected = {"pap": "PASS", "chap": "PASS", "author": "PASS_ADD"}
+        for name, attempt in attempts.items():
+            with self.subTest(request=name), d.connect() as c:
+                self.assertEqual(attempt(c).status_name, expected[name])
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+
+    def test_configured_user_logs_in_from_the_denied_device(self):
+        d, stub = self.denied_device_daemon()
+        for source in (OTHER, "127.0.0.1"):
+            with self.subTest(source=source), d.connect(source=source) as c:
+                self.assertEqual(c.pap("bob", "bpw").status_name, "PASS")
+            with self.subTest(source=source), d.connect(source=source) as c:
+                self.assertEqual(c.author("bob", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        self.assertEqual(stub.requests(), [])
+
+    def test_denied_nas_does_not_get_the_cached_radius_user(self):
+        d, stub = self.denied_device_daemon()
+        for source, code in ((NAS, "Access-Accept"), (OTHER, "Access-Reject"), (NAS, "Access-Accept")):
+            with d.radius(SECRET, tcp=True, source=source) as client:
+                self.assertEqual(client.access_request("alice", "apw", message_authenticator=True).code_name, code, source)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+
+    def child_module_daemon(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + self.OTHER_DEVICE + """
+	realm lab {
+		acl only-other { if (device == other) permit }
+		mavis backend acl = only-other
+""" + Stub2.module(childs=(1, 1)) + BACKEND + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        stub2.set(users={"alice": {"password": "bpw"}})
+        return d, stub, stub2
+
+    def test_child_module_answers_after_a_cache_entry_of_the_parent_module(self):
+        d, stub, stub2 = self.child_module_daemon()
+        self.assertEqual(self.pap(d, "apw", listener="lab"), "PASS")
+        self.assertEqual(self.pap(d, "apw", OTHER, "lab"), "FAIL", "the password of the parent module logs in from other")
+        self.assertEqual(self.pap(d, "bpw", OTHER, "lab"), "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH", "AUTH"])
+
+    def test_fallback_user_of_the_other_module_does_not_stop_the_answer(self):
+        d, stub, stub2 = self.child_module_daemon()
+        stub.set(users={"alice": {"password": "apw", "profile": "{ fallback-only }"}})
+        for _ in range(2):
+            self.assertEqual(self.pap(d, "apw", listener="lab"), "FAIL")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"], "the parent module answer is not in the cache")
+        self.assertEqual(self.pap(d, "bpw", OTHER, "lab"), "PASS")
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH"])
+
+    def test_each_module_answers_from_the_cache_for_its_devices(self):
+        d, stub, stub2 = self.child_module_daemon()
+        for _ in range(2):
+            self.assertEqual(self.pap(d, "apw", listener="lab"), "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+        for _ in range(2):
+            self.assertEqual(self.pap(d, "bpw", OTHER, "lab"), "PASS")
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH"])
+        # one cache entry for each module in the realm: the answer of the child module did not replace the entry of the parent module
+        for password, source in (("apw", "127.0.0.1"), ("bpw", OTHER)):
+            self.assertEqual(self.pap(d, password, source, "lab"), "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH"])
+
+    def test_timed_out_password_change_keeps_the_user_of_the_other_module_out_of_the_session(self):
+        state = {"password": b"old"}
+        child, requests = TimedOutPasswordChange.remote_peer(self, state)
+        chpass = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        parent = Stub.module(childs=(1, 1), script="\t\tscript out { set $$DN = \"cn=parent\" }\n")
+        # no cleanup run during the change: the expired entry stays until mavis_uncache_user() finds it
+        body = "\tcleanup interval = 600\n\tmavis cache timeout = 120\n" + parent + chpass + PERMIT + self.OTHER_DEVICE + """
+	log dn {
+		destination = "$tmp/dn.log"
+		prefix = ""
+		authentication format = "DN $${user} [$${dn}]"
+	}
+	authentication log = dn
+	realm lab {
+		acl only-other { if (device == other) permit }
+		mavis backend acl = only-other
+""" + child + chpass + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        for _ in range(2):
+            with d.connect(listener="lab") as c:
+                self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        self.assertEqual(d.wait_log("dn", "DN alice [cn=parent]\nDN alice [cn=parent]\n"), "DN alice [cn=parent]\n" * 2)
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"], "no cache entry of the parent module")
+        with d.connect(source=OTHER, listener="lab") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["old", "new", "new"]).status_name, "FAIL")
+        self.assertEqual(requests, ["CHPW"])
+        self.assertEqual(d.wait_log("dn", "DN alice []"), "DN alice [cn=parent]\n" * 2 + "DN alice []\n")
+        # the change of the child module also expires the cache entry of the parent module
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "AUTH"])
+
+    def test_password_change_of_one_module_expires_the_entry_of_the_other_module(self):
+        chpass = BACKEND.replace("login backend = mavis", "login backend = mavis chpass")
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + chpass + PERMIT + self.OTHER_DEVICE + """
+	realm lab {
+		acl only-other { if (device == other) permit }
+		mavis backend acl = only-other
+""" + Stub2.module(childs=(1, 1)) + chpass + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        stub2.set(users={"alice": {"password": "bpw", "new_password": "new"}})
+        for _ in range(2):
+            for password, source in (("apw", "127.0.0.1"), ("bpw", OTHER)):
+                with d.connect(source=source, listener="lab") as c:
+                    self.assertEqual(c.ascii_login("alice", password).status_name, "PASS")
+        self.assertEqual(([e["type"] for e in stub.requests()], [e["type"] for e in stub2.requests()]), (["AUTH"], ["AUTH"]))
+        with d.connect(source=OTHER, listener="lab") as c:
+            self.assertEqual(c.ascii_login("alice", "", data=["bpw", "new", "new"]).status_name, "PASS")
+        # the change through the child module also expires the cache entry of the parent module
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.ascii_login("alice", "apw").status_name, "PASS")
+        self.assertEqual(([e["type"] for e in stub.requests()], [e["type"] for e in stub2.requests()]), (["AUTH", "AUTH"], ["AUTH", "CHPW"]))
+
+    def test_group_acl_selects_the_module_once_for_each_session(self):
+        """The ACL sees no session user before the lookup: a cached user does not change the module of the session."""
+        body = "\tmavis cache timeout = 120\n\tchap backend = mavis\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	group staff { }
+	realm lab {
+		acl staff-only { if (member == staff) permit }
+		mavis backend acl = staff-only
+""" + Stub2.module(childs=(1, 1)) + BACKEND + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["staff"]}})
+        stub2.set(users={"alice": {"password": "bpw"}})
+        self.assertEqual(self.pap(d, "apw", listener="lab"), "PASS")
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.chap("alice", "bpw").status_name, "FAIL", "the child module answers for the cached user of the parent")
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.chap("alice", "apw").status_name, "PASS")
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "CHAP", "CHAP"])
+        self.assertEqual(stub2.requests(), [])
+
+    def test_user_acl_selects_the_module_after_the_user_name_of_an_augmented_enable(self):
+        """No INFO query without a user name: the ACL selects the module for alice."""
+        prefetch = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        body = Stub.module(childs=(1, 1)) + prefetch + PERMIT + """
+	user alice {
+		password login = mavis
+	}
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		enable 15 = login
+		augmented-enable = permit
+	}
+	acl only-alice { if (user == alice) permit deny }
+	mavis backend acl = only-alice
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect(source="127.0.0.92") as c:
+            r = c.enable("alice apw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("AUTH", "alice")])
+
+    def test_no_query_without_a_user_name_selects_the_module_of_the_user(self):
+        """No INFO query without a user name goes to the module of the parent realm; the user filter does not change that."""
+        for name_filter in ("", "\t\tmavis user filter = named\n"):
+            with self.subTest(user_filter=bool(name_filter)):
+                self.augmented_enable_in_the_child_realm(name_filter)
+
+    def augmented_enable_in_the_child_realm(self, name_filter):
+        prefetch = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        body = Stub.module(childs=(1, 1)) + prefetch + PERMIT + """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		enable 15 = login
+		augmented-enable = permit
+	}
+	realm lab {
+		user alice {
+			password login = mavis
+		}
+		acl only-alice { if (user == alice) permit }
+		mavis backend acl = only-alice
+		acl named { if (user =~ "^$$") deny permit }
+""" + name_filter + Stub2.module(childs=(1, 1)) + prefetch + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        stub2.set(users={"alice": {"password": "bpw"}})
+        with d.connect(source="127.0.0.92", listener="lab") as c:
+            r = c.enable("alice bpw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual(stub.requests(), [])
+        self.assertEqual([(e["type"], e["user"]) for e in stub2.requests()], [("AUTH", "alice")])
+
+    def test_answer_without_a_user_name_does_not_give_the_groups_of_the_user(self):
+        """Without a cache period, an INFO answer for no user name would stay in the session: no such query goes out."""
+        prefetch = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        body = "\tmavis cache timeout = 0\n" + Stub.module(childs=(1, 1)) + prefetch + PERMIT + """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		enable 15 = login
+		augmented-enable = permit
+	}
+	group staff { }
+	realm lab {
+		user alice {
+			password login = mavis
+		}
+		acl staff-only { if (member == staff) permit }
+		mavis backend acl = staff-only
+""" + Stub2.module(childs=(1, 1)) + prefetch + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"": {"member": ["staff"]}, "alice": {"password": "apw"}})
+        stub2.set(users={"alice": {"password": "bpw"}})
+        with d.connect(source="127.0.0.92", listener="lab") as c:
+            r = c.enable("alice apw", user="$enable$")
+        self.assertEqual((r.statuses, [(e["type"], e["user"]) for e in stub.requests()], stub2.requests()),
+                         (["GETPASS", "PASS"], [("AUTH", "alice")], []), r)
+
+    def test_augmented_enable_after_a_login_selects_the_module_of_its_user(self):
+        """A login as alice, then an augmented enable as bob on the connection: each session selects its own module."""
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		enable 15 = login
+		augmented-enable = permit
+	}
+	realm lab {
+		user bob {
+			password login = mavis
+		}
+		acl only-bob { if (user == bob) permit }
+		mavis backend acl = only-bob
+""" + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}, "bob": {"password": "ppw"}})
+        stub2.set(users={"bob": {"password": "bpw"}})
+        for same_id in (False, True):
+            with self.subTest(same_session_id=same_id), d.connect(source="127.0.0.92", listener="lab") as c:
+                login = c.session()
+                self.assertEqual(login.ascii_login("alice", "apw", user_in_start=False).statuses, ["GETUSER", "GETPASS", "PASS"])
+                enable = c.session(login.session_id if same_id else None)
+                r = enable.enable("bob bpw", user="$enable$")
+                self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("AUTH", "alice")] * 2)
+        self.assertEqual([(e["type"], e["user"]) for e in stub2.requests()], [("AUTH", "bob")] * 2)
+
+    def test_augmented_enable_keeps_the_user_of_the_answer(self):
+        """No cache period: the line keeps the user of the AUTH answer and its enable password."""
+        body = "\tmavis cache timeout = 0\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		augmented-enable = permit
+	}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ enable 15 = login }"}})
+        with d.connect(source="127.0.0.92") as c:
+            r = c.enable("alice apw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("AUTH", "alice")])
+
+    def test_augmented_enable_after_an_enforced_login_selects_the_module_of_its_user(self):
+        """anonymous-enable = deny: the login of alice, then the line of bob, whose cache entry is of another module."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	device enforced {
+		address = 127.0.0.93
+		key = $key
+		anonymous-enable = deny
+		augmented-enable = permit
+	}
+	realm lab {
+		acl only-bob { if (user == bob) permit }
+		mavis backend acl = only-bob
+		acl alice-acl { if (user == alice) permit deny }
+		enable user acl = alice-acl
+""" + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        stub2.set(users={"bob": {"password": "bpw", "profile": "{ enable 15 = login }"}})
+        for user, password in (("alice", "apw"), ("bob", "bpw")):
+            with d.connect(listener="lab") as c:
+                self.assertEqual(c.pap(user, password).status_name, "PASS")
+        with d.connect(source="127.0.0.93", listener="lab") as c:
+            s = c.session()
+            r = s.dialog(s.start(user="", service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15),
+                         {"GETUSER": ["alice"], "GETPASS": ["apw", "bob bpw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "GETPASS", "PASS"], r)
+        # the login of alice asks the parent module again; the line of bob asks the module of bob
+        self.assertEqual(([(e["type"], e["user"]) for e in stub.requests()], [(e["type"], e["user"]) for e in stub2.requests()]),
+                         ([("AUTH", "alice"), ("AUTH", "alice")], [("AUTH", "bob"), ("AUTH", "bob")]))
+
+    def test_enforced_login_after_an_info_answer_selects_the_module_of_its_user(self):
+        """The INFO answer for alice permits the enforced login; the login names bob of another module."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	device enforced {
+		address = 127.0.0.93
+		key = $key
+		anonymous-enable = deny
+	}
+	realm lab {
+		group staff { }
+		acl only-bob { if (user == bob) permit }
+		mavis backend acl = only-bob
+		acl staff-acl { if (member == staff) permit deny }
+		enable user acl = staff-acl
+""" + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["staff"]}})
+        stub2.set(users={"bob": {"password": "bpw", "profile": "{ enable 15 = login }"}})
+        with d.connect(listener="lab") as c:
+            self.assertEqual(c.pap("bob", "bpw").status_name, "PASS")
+        with d.connect(source="127.0.0.93", listener="lab") as c:
+            s = c.session()
+            r = s.dialog(s.start(user="alice", service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15), {"GETUSER": ["bob"], "GETPASS": ["bpw"]})
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
+        self.assertEqual(([(e["type"], e["user"]) for e in stub.requests()], [(e["type"], e["user"]) for e in stub2.requests()]),
+                         ([("INFO", "alice")], [("AUTH", "bob"), ("AUTH", "bob")]))
+
+    def test_ascii_login_selects_the_module_after_the_user_name(self):
+        """GETUSER: no lookup and no ACL evaluation before the user name arrives."""
+        prefetch = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        body = Stub.module(childs=(1, 1)) + prefetch + PERMIT + """
+	realm lab {
+		acl only-alice { if (user == alice) permit }
+		mavis backend acl = only-alice
+""" + Stub2.module(childs=(1, 1)) + prefetch + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        stub2.set(users={"alice": {"password": "bpw"}})
+        with d.connect(listener="lab") as c:
+            r = c.ascii_login("alice", "bpw", user_in_start=False)
+        self.assertEqual(r.statuses, ["GETUSER", "GETPASS", "PASS"], r)
+        self.assertEqual(stub.requests(), [])
+        self.assertEqual([(e["type"], e["user"]) for e in stub2.requests()], [("INFO", "alice"), ("AUTH", "alice")])
+
+    def test_user_name_rewrite_of_the_acl_does_not_give_the_entry_of_the_old_name(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + self.OTHER_DEVICE + """
+	rewrite lower {
+		rewrite /^Alice$$/ alice
+	}
+	acl lower-on-other { if (device == other) { rewrite user = lower } permit }
+	mavis backend acl = lower-on-other
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={"Alice": {"password": "upper"}, "alice": {"password": "lower"}})
+        for _ in range(2):
+            with d.connect() as c:
+                self.assertEqual(c.pap("Alice", "upper").status_name, "PASS")
+        self.assertEqual(stub.count(), 1, "the answer for Alice is not in the cache")
+        for password, status in (("upper", "FAIL"), ("lower", "PASS"), ("lower", "PASS")):
+            with self.subTest(password=password), d.connect(source=OTHER) as c:
+                self.assertEqual(c.pap("Alice", password).status_name, status)
+        # a NAK is not cached; the answer for the rewritten name is
+        self.assertEqual([e["user"] for e in stub.requests()], ["Alice", "alice", "alice"])
+
+    def test_rewrite_of_the_acl_is_a_rewrite_before_the_lookup(self):
+        """The ACL rewrites Shared to the configured rewritten-only user shared: login and authorization accept it."""
+        body = Stub.module(childs=(1, 1)) + BACKEND + """
+	profile any {
+		script { if (service == shell) { set priv-lvl = 1 } permit }
+	}
+	ruleset {
+		rule { script { profile = any permit } }
+	}
+	rewrite lower {
+		rewrite /^Shared$$/ shared
+	}
+	user shared {
+		password login = clear sharedpw
+		password pap = login
+		rewritten-only
+	}
+	acl lower { rewrite user = lower permit }
+	mavis backend acl = lower
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={})
+        attempts = {
+            "pap": (lambda c, user: c.pap(user, "sharedpw"), "PASS"),
+            "author": (lambda c, user: c.author(user, ["service=shell", "cmd="]), "PASS_ADD"),
+        }
+        for name, (attempt, status) in attempts.items():
+            with self.subTest(request=name):
+                with d.connect() as c:
+                    self.assertEqual(attempt(c, "Shared").status_name, status)
+                with d.connect() as c:
+                    self.assertEqual(attempt(c, "shared").status_name, "FAIL", "no rewrite")
+        self.assertEqual(stub.requests(), [])
+
+    def member_after_rewrite(self, parent, child):
+        """A login as Alice in lab; the ACLs rewrite Alice to the configured alice of group staff."""
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + "\tgroup staff { }\n" + parent + """
+	rewrite lower {
+		rewrite /^Alice$$/ alice
+	}
+	realm lab {
+		user alice {
+			password login = mavis
+			password pap = mavis
+			member = staff
+		}
+""" + child + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        stub2.set(users={"alice": {"password": "bpw"}})
+        return d, stub, stub2
+
+    def test_augmented_enable_with_prefetch_asks_the_module_of_each_user(self):
+        """Prefetch: the line of each user gets the INFO and AUTH queries of the module of that user."""
+        prefetch = BACKEND.replace("login backend = mavis", "login backend = mavis prefetch")
+        body = Stub.module(childs=(1, 1)) + prefetch + PERMIT + """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		augmented-enable = permit
+	}
+	realm lab {
+		acl only-bob { if (user == bob) permit }
+		mavis backend acl = only-bob
+""" + Stub2.module(childs=(1, 1)) + prefetch + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        enable = "{ enable 15 = login }"
+        stub.set(users={"alice": {"password": "apw", "profile": enable}, "bob": {"password": "ppw", "profile": enable}})
+        stub2.set(users={"alice": {"password": "xpw", "profile": enable}, "bob": {"password": "bpw", "profile": enable}})
+        for line in ("alice apw", "bob bpw"):
+            with self.subTest(line=line), d.connect(source="127.0.0.92", listener="lab") as c:
+                self.assertEqual(c.enable(line, user="$enable$").statuses, ["GETPASS", "PASS"])
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub.requests()], [("INFO", "alice", "ACK"), ("AUTH", "alice", "ACK")])
+        self.assertEqual([(e["type"], e["user"], e["result"]) for e in stub2.requests()], [("INFO", "bob", "ACK"), ("AUTH", "bob", "ACK")])
+
+    def test_member_of_an_alias_in_the_acl(self):
+        """The ACL sees the configured user of an alias."""
+        body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	group staff { }
+	realm lab {
+		user alice {
+			alias = al
+			password login = mavis
+			password pap = mavis
+			member = staff
+		}
+		acl staff-only { if (member == staff) permit }
+		mavis backend acl = staff-only
+""" + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"al": {"password": "apw"}, "alice": {"password": "apw"}})
+        stub2.set(users={"al": {"password": "bpw"}, "alice": {"password": "bpw"}})
+        self.assertEqual(self.pap_as(d, "al", "bpw", "lab"), "PASS", "the ACL did not see the user of the alias")
+        self.assertEqual((stub.requests(), [e["type"] for e in stub2.requests()]), ([], ["AUTH"]))
+
+    def test_mab_acl_sees_the_endpoint_not_the_user_of_the_same_name(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + PERMIT + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\tgroup users {{ }}
+\tuser "{MAB_USER}" {{ member = users }}
+\tacl no-users {{ if (member == users) deny permit }}
+\tmavis backend acl = no-users
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={MAB_USER: {"password": "apw", "profile": "{ }"}}, result={"MAB": "ACK"})
+        with d.radius(SECRET, tcp=True, source=NAS) as client:
+            self.assertEqual(mab(client).code_name, "Access-Accept", "the ACL saw the configured user")
+        self.assertEqual([e["type"] for e in stub.requests()], ["MAB"])
+
+    def test_module_choice_holds_when_the_password_arrives(self):
+        """Standard ASCII login: the ACL runs at the lookup after the user name; the password later does not change the choice."""
+        cases = (("if (password == bpw) deny permit", "PASS", [("AUTH", "alice")]),
+                 ("if (password == bpw) permit deny", "FAIL", []))
+        for acl, status, journal in cases:
+            with self.subTest(acl=acl):
+                body = Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	realm lab {
+		acl sel { %s }
+		mavis backend acl = sel
+""" % acl + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+                d = self.start_daemon(body, listen={"lab": "realm = lab"})
+                stub, stub2 = Stub(d), Stub2(d)
+                stub.set(users={"alice": {"password": "bpw"}})
+                stub2.set(users={"alice": {"password": "bpw"}})
+                with d.connect(listener="lab") as c:
+                    self.assertEqual(c.ascii_login("alice", "bpw").status_name, status)
+                self.assertEqual((stub.requests(), [(e["type"], e["user"]) for e in stub2.requests()]), ([], journal))
+
+    def test_authorization_uses_the_cache_entry_of_each_module(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + self.OTHER_DEVICE + """
+	profile shell1 {
+		script { if (service == shell) { if (cmd == "") { set priv-lvl = 1 permit } if (cmd =~ /^show /) permit deny } }
+	}
+	profile shell15 {
+		script { if (service == shell) { if (cmd == "") { set priv-lvl = 15 permit } permit } }
+	}
+	group staff { }
+	group admins { }
+	realm lab {
+		acl only-other { if (device == other) permit }
+		mavis backend acl = only-other
+""" + Stub2.module(childs=(1, 1)) + BACKEND + """
+		ruleset {
+			rule { script {
+				if (member == staff) { profile = shell1 permit }
+				if (member == admins) { profile = shell15 permit }
+				deny
+			} }
+		}
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["staff"]}})
+        stub2.set(users={"alice": {"password": "bpw", "member": ["admins"]}})
+        self.assertEqual(self.pap(d, "apw", listener="lab"), "PASS")
+        self.assertEqual(self.pap(d, "bpw", OTHER, "lab"), "PASS")
+        for _ in range(2):
+            for source, args, reload in (("127.0.0.1", ["priv-lvl=1"], "FAIL"), (OTHER, ["priv-lvl=15"], "PASS_ADD")):
+                with self.subTest(source=source), d.connect(source=source, listener="lab") as c:
+                    r = c.author("alice", ["service=shell", "cmd="])
+                    self.assertEqual((r.status_name, r.args), ("PASS_ADD", args))
+                    self.assertEqual(c.author("alice", ["service=shell", "cmd=show", "cmd-arg=version"]).status_name, "PASS_ADD")
+                    self.assertEqual(c.author("alice", ["service=shell", "cmd=reload", "cmd-arg=<cr>"]).status_name, reload)
+        self.assertEqual(([e["type"] for e in stub.requests()], [e["type"] for e in stub2.requests()]), (["AUTH"], ["AUTH"]))
+
+    def test_augmented_enable_after_an_enforced_login_does_not_keep_its_result(self):
+        """The line of bob does not keep the result, hint, action, message ID, label, rule, MAVIS latency, custom attribute or MFA setting of the login of alice."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	device enforced {
+		address = 127.0.0.93
+		key = $key
+		anonymous-enable = deny
+		augmented-enable = permit
+	}
+	realm lab {
+		acl fresh-bob {
+			if (user == alice) { custom_0 = "of-alice" label = "of-alice" }
+			if (user == bob) { if ("$${result}$${hint}$${action}$${msgid}$${label}$${rule}" =~ /./) deny if ("$${mavis.latency}" =~ /^0$$/) permit deny }
+		}
+		mavis backend acl = fresh-bob
+		acl alice-acl { if (user == alice) permit deny }
+		enable user acl = alice-acl
+""" + Stub2.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "profile": "{ mfa = yes }"}}, result={"MFA": "ACK"}, hold=1)
+        stub2.set(users={"bob": {"password": "bpw", "profile": "{ enable 15 = login }"}}, result={"MFA": "ACK"})
+        with d.connect(source="127.0.0.93", listener="lab") as c:
+            s = c.session()
+            statuses = [s.start(user="", service=tacacs.AUTHEN_SVC_ENABLE, priv_lvl=15).status_name, s.cont("alice").status_name]
+            s.send(tacacs.Packet.authen_continue("apw"))
+            deadline = time.monotonic() + 5
+            while stub.count() < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([e["type"] for e in stub.requests()], ["AUTH"])
+            # the AUTH answer for alice comes late: its latency is not 0
+            time.sleep(0.05)
+            stub.release(1)
+            statuses.append(tacacs.AuthenReply(s.recv()).status_name)
+            statuses.append(s.cont("bob bpw").status_name)
+        self.assertEqual(statuses, ["GETUSER", "GETPASS", "GETPASS", "PASS"])
+        self.assertEqual(([(e["type"], e["user"], e["custom"][0]) for e in stub.requests()],
+                          [(e["type"], e["user"], e["custom"][0]) for e in stub2.requests()]),
+                         ([("AUTH", "alice", "of-alice")], [("AUTH", "bob", None)]))
+
+    def test_enable_line_gives_the_configured_user_to_the_password_acl(self):
+        """The password ACL of the line sees the configured user."""
+        body = Stub.module(childs=(1, 1)) + BACKEND + """
+	group staff { }
+	acl staff-label { if (member == staff) { label = staff } permit }
+	password acl = staff-label
+	ruleset {
+		rule { script { if ("$${label}" == staff) permit } }
+	}
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		augmented-enable = permit
+	}
+	user alice {
+		password login = mavis
+		enable 15 = login
+		member = staff
+	}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}})
+        with d.connect(source="127.0.0.92") as c:
+            r = c.enable("alice apw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("AUTH", "alice")])
+
+    def test_mab_acl_sees_the_configured_endpoint(self):
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\tgroup users {{ }}
+\tgroup endpoints {{ }}
+\tuser "{MAB_USER}" {{ member = users }}
+\tendpoint "{MAB_USER}" {{ member = endpoints }}
+\tacl sel {{ if (member == endpoints) {{ label = endpoint }} if (member == users) deny permit }}
+\tmavis backend acl = sel
+\truleset {{
+\t\trule {{ script {{ if ("$${{label}}" == endpoint) permit }} }}
+\t}}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        with d.radius(SECRET, tcp=True, source=NAS) as client:
+            self.assertEqual(mab(client).code_name, "Access-Accept", "the ACL did not see the configured endpoint")
+        self.assertEqual(stub.requests(), [])
+
+    def test_mab_without_a_module_gets_the_configured_endpoint(self):
+        """The ACL denies the module; the configured endpoint applies."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\tgroup endpoints {{ }}
+\tendpoint "{MAB_USER}" {{ member = endpoints }}
+\tacl sel {{ if (member == endpoints) {{ label = endpoint }} deny }}
+\tmavis backend acl = sel
+\truleset {{
+\t\trule {{ script {{ if ("$${{label}}" == endpoint) permit }} }}
+\t}}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={MAB_USER: {}}, result={"MAB": "ACK"})
+        with d.radius(SECRET, tcp=True, source=NAS) as client:
+            self.assertEqual(mab(client).code_name, "Access-Accept", "the ACL did not run, or the configured endpoint did not apply")
+        self.assertEqual(stub.requests(), [])
+
+    def test_mab_acl_sees_the_configured_endpoint_after_a_rewrite(self):
+        """A rewrite in the ACL gives the configured endpoint of the new name, not the configured user of that name."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\tgroup users {{ }}
+\tgroup endpoints {{ }}
+\trewrite to-other {{ rewrite /^{MAB_USER}$$/ aabbccddeeff }}
+\tuser aabbccddeeff {{ member = users }}
+\tendpoint aabbccddeeff {{ member = endpoints }}
+\tacl sel {{ rewrite user = to-other if (member == endpoints) {{ label = endpoint }} if (member == users) deny permit }}
+\tmavis backend acl = sel
+\truleset {{
+\t\trule {{ script {{ if ("$${{label}}" == endpoint) permit }} }}
+\t}}
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        with d.radius(SECRET, tcp=True, source=NAS) as client:
+            self.assertEqual(mab(client).code_name, "Access-Accept", "the ACL did not see the configured endpoint of the new name")
+        self.assertEqual(stub.requests(), [])
+
+    def test_each_module_answers_mab_from_the_cache_for_its_nas(self):
+        other_nas = "127.0.0.78"
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + PERMIT + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\tdevice other-nas {{ address = {other_nas} radius.key = {SECRET} }}
+\trealm lab {{
+\t\tendpoint backend = mavis
+\t\tacl only-other {{ if (device == other-nas) permit }}
+\t\tmavis backend acl = only-other
+""" + Stub2.module(childs=(1, 1)) + """
+\t}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        vlan = '{ profile { script { set radius[Tunnel-Private-Group-ID] = "%s" permit } } }'
+        stub.set(users={MAB_USER: {"profile": vlan % 10}}, result={"MAB": "ACK"})
+        stub2.set(users={MAB_USER: {"profile": vlan % 20}}, result={"MAB": "ACK"})
+        for _ in range(2):
+            for source, group in ((NAS, b"10"), (other_nas, b"20")):
+                with self.subTest(source=source), d.radius(SECRET, tcp=True, source=source, listener="lab") as client:
+                    r = mab(client)
+                    self.assertEqual((r.code_name, r.get(TUNNEL_PRIVATE_GROUP_ID)), ("Access-Accept", [group]))
+        self.assertEqual(([e["type"] for e in stub.requests()], [e["type"] for e in stub2.requests()]), (["MAB"], ["MAB"]))
+
+    def test_member_after_a_rewrite_in_the_same_acl(self):
+        d, stub, stub2 = self.member_after_rewrite("", """
+		acl sel { rewrite user = lower if (member == staff) permit }
+		mavis backend acl = sel
+""")
+        self.assertEqual(self.pap_as(d, "Alice", "bpw", "lab"), "PASS", "the ACL tested the group without the user")
+        self.assertEqual((stub.requests(), [(e["type"], e["user"]) for e in stub2.requests()]), ([], [("AUTH", "alice")]))
+
+    def test_member_after_a_rewrite_in_a_nested_acl(self):
+        d, stub, stub2 = self.member_after_rewrite("", """
+		acl inner { rewrite user = lower }
+		acl sel { if (acl == inner) deny if (member == staff) permit }
+		mavis backend acl = sel
+""")
+        self.assertEqual(self.pap_as(d, "Alice", "bpw", "lab"), "PASS", "the ACL tested the group without the user")
+        self.assertEqual((stub.requests(), [(e["type"], e["user"]) for e in stub2.requests()]), ([], [("AUTH", "alice")]))
+
+    def test_member_in_the_parent_acl_after_a_rewrite_in_the_child_acl(self):
+        d, stub, stub2 = self.member_after_rewrite("""
+	acl staff-only { if (member == staff) permit deny }
+	mavis backend acl = staff-only
+""", """
+		acl sel { rewrite user = lower }
+		mavis backend acl = sel
+""")
+        self.assertEqual(self.pap_as(d, "Alice", "apw", "lab"), "PASS", "the parent ACL tested the group without the user")
+        self.assertEqual(([(e["type"], e["user"]) for e in stub.requests()], stub2.requests()), ([("AUTH", "alice")], []))
+
+    def pap_as(self, d, user, password, listener=None):
+        with d.connect(listener=listener) as c:
+            return c.pap(user, password).status_name
+
+    def test_enable_line_keeps_the_rewritten_user(self):
+        """The ACL rewrites Shared to shared, a user with another enable policy: the line keeps shared and its AUTH answer."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + PERMIT + """
+	device enablelogin {
+		address = 127.0.0.92
+		key = $key
+		augmented-enable = permit
+	}
+	rewrite lower {
+		rewrite /^Shared$$/ shared
+	}
+	user Shared {
+		password login = mavis
+		enable 15 = deny
+	}
+	user shared {
+		password login = mavis
+		enable 15 = login
+		rewritten-only
+	}
+	acl lower { rewrite user = lower permit }
+	mavis backend acl = lower
+	log original {
+		destination = "$tmp/original.log"
+		prefix = ""
+		authentication format = "ORIGINAL $${user} $${user.original}"
+	}
+	authentication log = original
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={"Shared": {"password": "spw"}, "shared": {"password": "spw"}})
+        with d.connect(source="127.0.0.92") as c:
+            r = c.enable("Shared spw", user="$enable$")
+        self.assertEqual(r.statuses, ["GETPASS", "PASS"], r)
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("AUTH", "shared")])
+        d.wait_log("authentication", "127.0.0.92\tshared\ttty0\t127.0.0.1\tenable login succeeded")
+        self.assertEqual(d.wait_log("original", "ORIGINAL"), "ORIGINAL shared Shared\n")
+
+    def test_second_factor_uses_the_cache_entry_of_its_module(self):
+        """The MFA answer for the module of the session: the cache entry of the other module stays, and so does its own."""
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + BACKEND + SHELL_PROFILES + self.OTHER_DEVICE + """
+	group staff { }
+	group admins { }
+	acl mfa-local { if (device == localhost) permit }
+	mavis mfa acl = mfa-local
+	realm lab {
+		acl only-other { if (device == other) permit }
+		mavis backend acl = only-other
+""" + Stub2.module(childs=(1, 1)) + BACKEND + """
+		ruleset {
+			rule { script {
+				if (member == staff) { profile = shell1 permit }
+				if (member == admins && device == other) { profile = shell15 permit }
+				deny
+			} }
+		}
+	}
+"""
+        d = self.start_daemon(body, listen={"lab": "realm = lab"})
+        stub, stub2 = Stub(d), Stub2(d)
+        stub.set(users={"alice": {"password": "apw", "member": ["staff"]}}, result={"MFA": "ACK"}, hold=2)
+        stub2.set(users={"alice": {"password": "bpw", "member": ["admins"]}})
+        with d.connect(listener="lab") as c:
+            login = c.session()
+            self.assertEqual(login.start(user="alice").status_name, "GETPASS")
+            login.send(tacacs.Packet.authen_continue("apw"))
+            deadline = time.monotonic() + 5
+            while stub.count() < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "MFA"])
+            # the child module answers for other while the second factor waits: its answer is the cache entry now
+            self.assertEqual(self.pap(d, "bpw", OTHER, "lab"), "PASS")
+            stub.release(2)
+            self.assertEqual(tacacs.AuthenReply(login.recv()).status_name, "PASS")
+        self.assertEqual(self.pap(d, "bpw", OTHER, "lab"), "PASS")
+        self.assertEqual([e["type"] for e in stub2.requests()], ["AUTH"], "the cache entry of the child module is gone")
+        # the cached answer of the parent module, with its groups
+        with d.connect(listener="lab") as c:
+            r = c.author("alice", ["service=shell", "cmd="])
+        self.assertEqual((r.status_name, r.args), ("PASS_ADD", ["priv-lvl=1"]))
+        self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "MFA"])
+
+    def test_denied_nas_does_not_get_the_cached_endpoint(self):
+        other_nas = "127.0.0.78"
+        body = "\tmavis cache timeout = 120\n" + Stub.module(childs=(1, 1)) + PERMIT + f"""
+\tinclude = "{DICTIONARY}"
+\tendpoint backend = mavis
+\tdevice radius-nas {{ address = {NAS} radius.key = {SECRET} }}
+\tdevice other-nas {{ address = {other_nas} radius.key = {SECRET} }}
+\tacl not-other {{ if (device == other-nas) deny permit }}
+\tmavis backend acl = not-other
+"""
+        d = self.start_daemon(body)
+        stub = Stub(d)
+        stub.set(users={MAB_USER: {"password": "apw", "profile": "{ }"}}, result={"MAB": "ACK"})
+        for source, code in ((NAS, "Access-Accept"), (other_nas, "Access-Reject"), (NAS, "Access-Accept")):
+            with d.radius(SECRET, tcp=True, source=source) as client:
+                self.assertEqual(mab(client).code_name, code, source)
+        self.assertEqual([e["type"] for e in stub.requests()], ["MAB"])
+
+
+@needs_loopback_net
+class CachedDaclOfTheSelectedModule(DaemonTestCase):
+    """A cached MAVIS dACL answers only for the module that "mavis backend acl" selects for the download."""
+
+    UDP = True
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+	device other-nas {
+		address = 127.0.0.78
+		radius.key = %s
+	}
+	acl not-other { if (device == other-nas) deny permit }
+	mavis backend acl = not-other
+""" % DACL_SECRET
+
+    def test_acl_of_the_download_sees_no_user(self):
+        """A configured user with the name of the dACL: the ACL of the download does not see it."""
+        d = self.start_daemon(RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+	group users { }
+	user demoacl { member = users }
+	acl no-users { if (member == users) deny permit }
+	mavis backend acl = no-users
+""", udp=True)
+        stub = Stub(d)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, None, daemon=d)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), "the ACL saw the configured user")
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK"])
+
+    def test_denied_nas_does_not_get_the_cached_dacl(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        self.assertEqual(download_dacl_at(self, None, "127.0.0.78"), ("Access-Reject", b""), "the ACL denies the module, the cache answers")
+        # a NOTFOUND answer: the permitted NAS still gets the cached answer
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "NOTFOUND"])
+
+
+@needs_loopback_net
+class CachedDaclOfTheOtherModule(DaemonTestCase):
+    """Two modules for one realm: a download for the child module does not get the cached dACL of the parent module."""
+
+    UDP = True
+    LISTEN = {"lab": "protocol = UDP realm = lab"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+	device other-nas {
+		address = 127.0.0.78
+		radius.key = %s
+	}
+	realm lab {
+		user backend = mavis
+		acl only-other { if (device == other-nas) permit }
+		mavis backend acl = only-other
+""" % DACL_SECRET + Stub2.module(childs=(1, 1)) + """
+	}
+"""
+
+    def test_child_module_does_not_get_the_cached_dacl_of_the_parent_module(self):
+        stub, stub2 = Stub(self.daemon), Stub2(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        stub2.set(dacls={})
+        code, vsa = download_dacl_at(self, "lab")
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        self.assertEqual(download_dacl_at(self, "lab", "127.0.0.78"), ("Access-Reject", b""), "the cached dACL of the parent module")
+        # the parent module answers NOTFOUND now: the first NAS still gets the cached dACL
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "lab")
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type="DACL")], [("lab", "ACK"), ("lab", "NOTFOUND")])
+        self.assertEqual([(e["realm"], e["result"]) for e in stub2.requests(type="DACL")], [("lab", "NOTFOUND")])
+
+
+@needs_loopback_net
+class CachedDaclAckWithoutADacl(DaemonTestCase):
+    """An ACK without a dACL removes only the cached dACL of its module: that download gets the configured dACL of the parent realm."""
+
+    UDP = True
+    LISTEN = {"lab": "protocol = UDP realm = lab"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+	dacl demoacl { data = "permit ip any any" }
+	device other-nas {
+		address = 127.0.0.78
+		radius.key = %s
+	}
+	realm lab {
+		user backend = mavis
+		acl only-other { if (device == other-nas) permit }
+		mavis backend acl = only-other
+""" % DACL_SECRET + Stub2.module(childs=(1, 1)) + """
+	}
+"""
+
+    def test_ack_without_a_dacl_removes_only_the_entry_of_its_module(self):
+        stub, stub2 = Stub(self.daemon), Stub2(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        stub2.set(dacls={"demoacl": '{ data = "permit tcp any any" }'})
+        self.assertIn(b"deny ip any any", download_dacl_at(self, "lab")[1])
+        self.assertIn(b"permit tcp any any", download_dacl_at(self, "lab", "127.0.0.78")[1])
+        # both answers are in the cache of the realm
+        stub2.set(dacls={})
+        code, vsa = download_dacl_at(self, "lab", "127.0.0.78")
+        self.assertEqual((code, b"permit tcp any any" in vsa), ("Access-Accept", True), vsa)
+        stub2.set(dacls={}, result={"DACL": "ACK"})
+        code, vsa = download_dacl_at(self, "lab", "127.0.0.78")
+        self.assertEqual((code, b"permit ip any any" in vsa, b"permit tcp any any" in vsa), ("Access-Accept", True, False), vsa)
+        stub2.set(dacls={}, result={})
+        code, vsa = download_dacl_at(self, "lab", "127.0.0.78")
+        self.assertEqual((code, b"permit ip any any" in vsa, b"permit tcp any any" in vsa), ("Access-Accept", True, False), vsa)
+        # the cached dACL of the parent module stays
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "lab")
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "NOTFOUND"])
+        self.assertEqual([e["result"] for e in stub2.requests(type="DACL")], ["ACK", "NOTFOUND", "ACK", "NOTFOUND"])
+
+
+@needs_loopback_net
+class ConfiguredDaclOfTheSessionRealm(DaemonTestCase):
+    """A configured dACL of the session realm wins over the MAVIS answer: the answer is not parsed."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + """
+	mavis cache timeout = 120
+	realm child {
+		user backend = mavis
+		dacl demoacl { data = "permit ip any any" }
+""" + Stub.module(childs=(1, 1)) + """
+	}
+"""
+
+    def test_answer_does_not_replace_the_configured_dacl(self):
+        stub = Stub(self.daemon)
+        for profile in ('{ data = "deny ip any any" }', '{ data = "deny ip any any"'):
+            with self.subTest(profile=profile):
+                stub.set(dacls={"demoacl": profile})
+                code, vsa = download_dacl_at(self, "child")
+                self.assertEqual((code, b"permit ip any any" in vsa, b"deny ip any any" in vsa), ("Access-Accept", True, False), vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK"])
+
+
+@needs_loopback_net
+class CachedDaclExpires(DaemonTestCase):
+    """An expired cached dACL leaves the tree: the download then gets the configured dACL of the parent realm."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + """
+	cleanup interval = 600
+	dacl demoacl { data = "permit ip any any" }
+	realm child {
+		user backend = mavis
+		mavis cache timeout = %d
+""" % CACHE_PERIOD + Stub.module(childs=(1, 1)) + """
+	}
+"""
+
+    def test_parent_dacl_after_the_expiry(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child")
+        answered = time.time()
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), "the cached dACL")
+        wait_until_expired(answered)
+        code, vsa = download_dacl_at(self, "child")
+        self.assertEqual((code, b"permit ip any any" in vsa, b"deny ip any any" in vsa), ("Access-Accept", True, False), vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "NOTFOUND", "NOTFOUND"])
+
+
+@needs_loopback_net
+class CachedDaclAndAMalformedList(DaemonTestCase):
+    """A malformed list in a dACL answer: an ACK rejects the download, an ERR answer stays a backend error; the cached dACL stays."""
+
+    UDP = True
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+"""
+
+    def test_cached_dacl_stays(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        stub.set(users={"demoacl": {"member": '"ops" "admins"'}}, dacls={"demoacl": '{ data = "permit tcp any any" }'})
+        self.assertEqual(download_dacl_at(self, None), ("Access-Reject", b""))
+        stub.set(users={"demoacl": {"non_ack": {"member": '"ops" "admins"'}}}, result={"DACL": "ERROR"})
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        stub.set(dacls={}, result={})
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        self.assertEqual([e["result"] for e in stub.requests(type="DACL")], ["ACK", "ACK", "ERROR", "NOTFOUND"])
+
+
+@needs_loopback_net
+class CachedDaclInAProfileScript(DaemonTestCase):
+    """${dacl:...} in a profile script of a static user: the version of the cached dACL of the module of the session."""
+
+    UDP = True
+    CONFIG = None
+    POLICY = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+	user bob {
+		password login = clear bpw
+		password pap = login
+	}
+	profile p {
+		script {
+			set radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=$${dacl:demoacl}"
+			if ("$${label}" == staff) permit
+			deny
+		}
+	}
+	ruleset {
+		rule { script { label = staff profile = p permit } }
+	}
+"""
+
+    def static_user_after_a_cached_dacl(self, extra=""):
+        d = self.start_daemon(self.POLICY + extra, udp=True)
+        stub = Stub(d)
+        self.d, self.stub = d, stub
+        stub.set(dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+        self.assertEqual(download_dacl_at(self, None, daemon=d)[0], "Access-Accept")
+        r = self.radius(DACL_SECRET, daemon=d, source=DACL_NAS).access_request("bob", "bpw", message_authenticator=True)
+        self.assertEqual([e["type"] for e in stub.requests()], ["DACL"], "the login of bob asks MAVIS")
+        return r.code_name, b"".join(r.get(VENDOR_SPECIFIC) or [])
+
+    def test_version_of_the_cached_dacl(self):
+        code, vsa = self.static_user_after_a_cached_dacl()
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-0000002a", vsa)
+
+    def test_no_acl_evaluation_in_the_script(self):
+        """The lookup of bob selects the module: the ACL does not run again in the script."""
+        code, vsa = self.static_user_after_a_cached_dacl("\tacl backend { label = backend permit }\n\tmavis backend acl = backend\n")
+        self.assertEqual(code, "Access-Accept", "the ACL changed the label of the profile script")
+        self.assertIn(b"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-0000002a", vsa)
+
+    def test_session_without_a_module_does_not_get_the_version_of_the_cached_dacl(self):
+        code, vsa = self.static_user_after_a_cached_dacl("\tacl backend { if (user == bob) deny permit }\n\tmavis backend acl = backend\n")
+        self.assertEqual(code, "Access-Accept")
+        versions = re.findall(rb"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-([0-9a-f]{8})", vsa)
+        self.assertEqual(len(versions), 1, vsa)
+        self.assertAlmostEqual(int(versions[0], 16), time.time(), delta=60, msg="not the current time")
+        # the dACL is in the cache: after a NOTFOUND answer the download gets it
+        self.stub.set(dacls={})
+        code, vsa = download_dacl_at(self, None, daemon=self.d)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        self.assertEqual([e["result"] for e in self.stub.requests(type="DACL")], ["ACK", "NOTFOUND"])
+
+
+@needs_loopback_net
+class CachedDaclOfTheChildRealmInAProfileScript(DaemonTestCase):
+    """A child realm with a backend ACL, a cached MAVIS dACL there and a configured dACL of the same name in the parent realm."""
+
+    UDP = True
+    CONFIG = None
+
+    def static_user_after_a_cached_child_dacl(self, acl):
+        d = self.start_daemon(RADIUS_NAS + """
+	mavis cache timeout = 120
+	dacl demoacl { version = 7 data = "permit ip any any" }
+	realm child {
+		acl sel { %s }
+		mavis backend acl = sel
+""" % acl + Stub.module(childs=(1, 1)) + BACKEND + """
+		user bob {
+			password login = clear bpw
+			password pap = login
+		}
+		profile p {
+			script {
+				set radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=$${dacl:demoacl}"
+				permit
+			}
+		}
+		ruleset {
+			rule { script { profile = p permit } }
+		}
+	}
+""", udp=True, listen={"child": "protocol = UDP realm = child"})
+        self.d, self.stub = d, Stub(d)
+        self.stub.set(users={"alice": {"password": "apw"}}, dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child", daemon=d)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        r = self.radius(DACL_SECRET, daemon=d, listener="child", source=DACL_NAS).access_request("bob", "bpw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept")
+        return re.findall(rb"ACS:CiscoSecure-Defined-ACL=#ACSACL#demoacl-([0-9a-f]{8})", b"".join(r.get(VENDOR_SPECIFIC) or []))
+
+    def test_static_user_gets_the_version_of_the_cached_dacl_of_its_module(self):
+        self.assertEqual(self.static_user_after_a_cached_child_dacl("permit"), [b"0000002a"], "not the version of the child module")
+        # the child dACL is still in the cache: a NOTFOUND answer does not remove it
+        self.stub.set(dacls={})
+        code, vsa = download_dacl_at(self, "child", daemon=self.d)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        self.assertEqual([e["result"] for e in self.stub.requests(type="DACL")], ["ACK", "NOTFOUND"])
+
+    def test_static_user_without_a_module_gets_the_version_of_the_parent(self):
+        self.assertEqual(self.static_user_after_a_cached_child_dacl("if (user == bob) deny permit"), [b"00000007"],
+                         "the version of the cached dACL of the module that the ACL denies")
+
+    def test_backend_acl_gets_the_version_of_the_parent(self):
+        """${dacl:...} in the backend ACL: the module is not known yet, so no cached dACL; the configured dACL of the parent."""
+        acl = 'if (user == alice) { if ("$${dacl:demoacl}" =~ /-00000007$$/) permit deny } permit'
+        self.assertEqual(self.static_user_after_a_cached_child_dacl(acl), [b"0000002a"])
+        r = self.radius(DACL_SECRET, daemon=self.d, listener="child", source=DACL_NAS).access_request("alice", "apw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", "the ACL got the version of the cached dACL")
+        self.assertEqual([(e["type"], e["user"]) for e in self.stub.requests()], [("DACL", "demoacl"), ("AUTH", "alice")])
+
+    def test_backend_acl_of_a_middle_realm_gets_the_version_of_the_configuration(self):
+        """${dacl:...} in the ACL of a middle realm, the module in the top realm: no cached dACL before the module choice."""
+        d = self.start_daemon(RADIUS_NAS + """
+	mavis cache timeout = 120
+	dacl demoacl { version = 7 data = "permit ip any any" }
+""" + Stub.module(childs=(1, 1)) + BACKEND + """
+	ruleset {
+		rule { script { if ("$${label}" == configured) permit } }
+	}
+	realm middle {
+		acl sel { if (user == alice) { if ("$${dacl:demoacl}" =~ /-00000007$$/) { label = configured permit } deny } permit }
+		mavis backend acl = sel
+		realm child {
+			user backend = mavis
+			mavis cache timeout = 120
+		}
+	}
+""", udp=True, listen={"child": "protocol = UDP realm = child"})
+        stub = Stub(d)
+        stub.set(users={"alice": {"password": "apw"}}, dacls={"demoacl": '{ version = 42 data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, "child", daemon=d)
+        self.assertEqual((code, b"deny ip any any" in vsa), ("Access-Accept", True), vsa)
+        r = self.radius(DACL_SECRET, daemon=d, listener="child", source=DACL_NAS).access_request("alice", "apw", message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Accept", "the ACL got the version of the cached dACL")
+        self.assertEqual([(e["type"], e["user"]) for e in stub.requests()], [("DACL", "demoacl"), ("AUTH", "alice")])
+
+
+@needs_loopback_net
+class CachedDaclOfTheParentRealm(DaemonTestCase):
+    """A child realm with the module of its parent does not use a MAVIS dACL that the parent realm cached."""
+
+    UDP = True
+    LISTEN = {"child": "protocol = UDP realm = child"}
+    CONFIG = RADIUS_NAS + Stub.module(childs=(1, 1)) + """
+	mavis cache timeout = 120
+	user backend = mavis
+	realm child { }
+"""
+
+    def test_child_does_not_get_the_cached_dacl_of_the_parent(self):
+        stub = Stub(self.daemon)
+        stub.set(dacls={"demoacl": '{ data = "deny ip any any" }'})
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        # the module has no dACL for the child realm
+        stub.set(dacls={})
+        self.assertEqual(download_dacl_at(self, "child"), ("Access-Reject", b""), "the child gets the cached dACL of the parent")
+        # the parent still uses its cached answer
+        code, vsa = download_dacl_at(self, None)
+        self.assertEqual(code, "Access-Accept")
+        self.assertIn(b"deny ip any any", vsa)
+        self.assertEqual([(e["realm"], e["result"]) for e in stub.requests(type="DACL")],
+                         [("default", "ACK"), ("child", "NOTFOUND"), ("default", "NOTFOUND")])
+
 
 @needs_loopback_net
 class MavisDaclInTheSessionRealm(DaemonTestCase):

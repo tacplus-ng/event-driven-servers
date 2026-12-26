@@ -79,12 +79,12 @@ static void mavis_mark_user_requests_stale(tac_realm *r, const str_t *username)
 	    s->mavis_data->stale = 1;
 }
 
+// the answers of each module that can answer for the realm: its own and the modules of its parent realms
 static void mavis_expire_user(tac_realm *r, const str_t *username)
 {
-    if (r->usertable) {
-	tac_user user = {.name = *username };
-	tac_user *u = RB_lookup(r->usertable, &user);
-	if (u && u->dynamic)
+    for (tac_realm * b = r; b; b = b->parent) {
+	tac_user *u = lookup_cached(r->usertable, username, b->mcx);
+	if (u)
 	    u->dynamic = 1;
     }
 }
@@ -178,23 +178,24 @@ static int mavis_lists_malformed(tac_session *session, av_ctx *avc)
 // the next login of the user asks the backend; the session keeps the user whose profile it can still use
 static void mavis_uncache_user(tac_session *session)
 {
-    tac_user user = {.name = session->username };
+    mavis_ctx *backend = session_backend(session);
     for (tac_realm * r = session->ctx->realm; r; r = r->parent) {
 	rb_tree_t *usertable = session->is_callcheck ? r->endpointtable : r->usertable;
-	rb_node_t *rbn = usertable ? RB_search(usertable, &user) : NULL;
-	tac_user *u = rbn ? RB_payload(rbn, tac_user *) : NULL;
-	if (!u || !u->dynamic)
-	    continue;
-	// lookup_user() takes a MAVIS user from the session realm only
-	if (r == session->ctx->realm && !session->user_is_session_specific) {
-	    RB_delete_but_keep_data(usertable, rbn);
-	    // in no user table now: the release at the session end frees it
-	    u->dropped = 1;
-	    session->user = u;
-	    hold_session_user(session);
-	    session->user_is_session_specific = 1;
-	} else
-	    u->dynamic = 1;
+	for (tac_realm * b = r; b; b = b->parent) {
+	    tac_user *u = lookup_cached(usertable, &session->username, b->mcx);
+	    if (!u)
+		continue;
+	    // lookup_user() takes a MAVIS user from the session realm and the module of the session only
+	    if (r == session->ctx->realm && b->mcx == backend && !session->user_is_session_specific) {
+		RB_delete_but_keep_data(usertable, RB_search(usertable, u));
+		// in no user table now: the release at the session end frees it
+		u->dropped = 1;
+		session->user = u;
+		hold_session_user(session);
+		session->user_is_session_specific = 1;
+	    } else
+		u->dynamic = 1;
+	}
     }
 }
 
@@ -340,11 +341,7 @@ void dump_hex_mschap(u_char *data, size_t data_len, char **buf)
 
 void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *const type, enum pw_ix pw_ix)
 {
-    mavis_ctx *mcx = NULL;
-    if (session->mavis_data)
-	mcx = session->mavis_data->mcx;
-    else
-	mcx = lookup_mcx(session);
+    mavis_ctx *mcx = session_backend(session);
 
     if (!mcx) {
 	f(session);
@@ -370,16 +367,16 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 
     // A CHAP or MS-CHAP reply only confirms the response: the session keeps its user, also if the cache drops it.
     if ((!strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MSCHAP)) && session->user && session->user->dynamic
-	&& session->user->name.len == session->username.len && !strcmp(session->user->name.txt, session->username.txt))
+	&& session->user->key.name.len == session->username.len && !strcmp(session->user->key.name.txt, session->username.txt))
 	session->user_is_session_specific = 1;
 
     report(session, LOG_INFO_MAVIS, ~0, "looking for user %s in MAVIS backend", session->username.txt);
 
-    if (!session->mavis_data) {
+    if (!session->mavis_data)
 	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
-	session->mavis_data->mcx = mcx;
-    }
 
+    // the module of this request: the answer, a cancel and the cache entry use it
+    session->mavis_data->mcx = mcx;
     session->mavis_data->mavisfn = f;
     session->mavis_data->mavistype = type;
     session->mavis_data->pw_ix = pw_ix;
@@ -592,7 +589,8 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
     // only an ACK permits an AUTH request: a cached hash of another login type must not decide it
     if (is_auth)
 	session->mavisauth_res = S_deny;
-    int stale = session->mavis_data->stale;
+    // an answer for another module than the module of the session does not go into the cache
+    int stale = session->mavis_data->stale || !session->backend_set || session->backend != session->mavis_data->mcx;
     // an endpoint has no password to change
     int mustchange = !is_mab && (av_get(avc, AV_A_PASSWORD_MUSTCHANGE) || (session->passwd_mustchange && !is_chpw));
     if (result && !strcmp(result, AV_V_RESULT_OK) && mustchange && !stale)
@@ -677,23 +675,20 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		session->user = NULL;
 
 		u = new_user(username.txt, S_mavis, r);
+		u->key.backend = session->mavis_data->mcx;
 		made_user = 1;
-		for (tac_realm * rf = r; rf; rf = rf->parent) {
-		    rb_node_t *rbn = *usertable ? RB_search(*usertable, u) : NULL;
-		    if (!rbn)
-			continue;
-		    tac_user *uf = RB_payload(rbn, tac_user *);
-		    if (uf->dynamic && (rf != r || stale))
-			continue;
-		    if (uf->fallback_only) {
-			free_user(u);
-			report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->name.txt);
-			return;
-		    }
-		    if (uf->dynamic)
-			RB_delete(*usertable, rbn);
-		    break;
+		// a configured user decides, else the cached answer of the module; the answer replaces that cached answer
+		tac_user *uf = lookup_static(*usertable, &u->key.name);
+		tac_user *cached = stale ? NULL : lookup_cached(*usertable, &u->key.name, u->key.backend);
+		if (!uf)
+		    uf = cached;
+		if (uf && uf->fallback_only) {
+		    free_user(u);
+		    report(session, LOG_DEBUG, DEBUG_AUTHEN_FLAG, "Not in emergency mode, ignoring user %s", uf->key.name.txt);
+		    return;
 		}
+		if (cached)
+		    RB_search_and_delete(*usertable, cached);
 
 		u->dynamic = io_now.tv_sec + caching_period;
 
@@ -740,9 +735,9 @@ static void mavis_lookup_final(tac_session *session, av_ctx *avc)
 		}
 		backend_groups_end(1);
 
-		if (caching_period) {
+		if (caching_period && u->key.backend) {
 		    if (!*usertable)
-			*usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+			*usertable = RB_tree_new(compare_cache_key, (void (*)(void *)) free_user);
 		    RB_insert(*usertable, u);
 		    u->dropped = 0;
 		    session->user_is_session_specific = 0;
@@ -1177,11 +1172,7 @@ static void mavis_dacl_callback(tac_session *session)
 
 void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const char *const type)
 {
-    mavis_ctx *mcx = NULL;
-    if (session->mavis_data)
-	mcx = session->mavis_data->mcx;
-    else
-	mcx = lookup_mcx(session);
+    mavis_ctx *mcx = session_backend(session);
 
     if (!mcx) {
 	f(session);
@@ -1198,11 +1189,10 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 
     report(session, LOG_INFO_MAVIS, ~0, "looking for dacl %s in MAVIS backend", session->username.txt);
 
-    if (!session->mavis_data) {
+    if (!session->mavis_data)
 	session->mavis_data = mem_alloc(session->mem, sizeof(struct mavis_data));
-	session->mavis_data->mcx = mcx;
-    }
 
+    session->mavis_data->mcx = mcx;
     session->mavis_data->mavisfn = f;
     session->mavis_data->mavistype = type;
     session->mavis_data->start = io_now;
@@ -1239,17 +1229,16 @@ static void mavis_dacl_lookup_final(tac_session *session, av_ctx *avc)
     char *result = mavis_answer_result(session, avc, session->username.txt);
     if (result && !strcmp(result, AV_V_RESULT_OK)) {
 
-	// the answer belongs to the session realm and replaces only a dynamic dACL there
-	struct rad_dacl key = {.name = session->username };
-	struct rad_dacl *dacl = r->dacls ? RB_lookup(r->dacls, &key) : NULL;
-	if (dacl && dacl->dynamic) {
+	// the answer belongs to the session realm and replaces only the dynamic dACL of its module there; a configured dACL there wins
+	mavis_ctx *backend = session->mavis_data->mcx;
+	struct rad_dacl *dacl = lookup_cached(r->dacls, &session->username, backend);
+	if (dacl)
 	    RB_search_and_delete(r->dacls, dacl);
-	    dacl = NULL;
-	}
+	dacl = lookup_static(r->dacls, &session->username);
 
 	struct sym sym = {.filename = session->username.txt,.line = 1,.flag_prohibit_include = 1,.flag_prohibit_envvar = 1 };
 	char *profile = av_get(avc, AV_A_TACPROFILE);
-	if (dacl || !profile || parse_dacl_fmt(&sym, session, r, profile))
+	if (dacl || !profile || parse_dacl_fmt(&sym, session, r, profile, backend))
 	    session->radius_data->dacl = NULL;
 	else
 	    session->mavisauth_res = S_permit;

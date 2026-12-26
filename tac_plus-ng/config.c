@@ -155,6 +155,21 @@ int compare_name(const void *a, const void *b)
     return strcmp(((struct tac_name *) a)->name.txt, ((struct tac_name *) b)->name.txt);
 }
 
+// the name as compare_name() does, then the module: the answers of two modules and a configured entry of one name coexist
+int compare_cache_key(const void *a, const void *b)
+{
+    const struct tac_cache_key *ka = a, *kb = b;
+    if (ka->name.len != kb->name.len)
+	return ka->name.len < kb->name.len ? -1 : +1;
+    int res = strcmp(ka->name.txt, kb->name.txt);
+    if (res)
+	return res;
+    uintptr_t ba = (uintptr_t) ka->backend, bb = (uintptr_t) kb->backend;
+    if (ba < bb)
+	return -1;
+    return ba > bb ? +1 : 0;
+}
+
 #ifdef WITH_SSL
 int compare_fingerprint(const void *a, const void *b)
 {
@@ -924,29 +939,59 @@ void expire_dynamic_acls(tac_realm *r)
 	    expire_dynamic_acls(RB_payload(rbn, tac_realm *));
 }
 
-tac_user *lookup_user(tac_session *session)
+// Lookups in the user, endpoint and dACL trees. A key without a module finds configured entries only.
+void *lookup_static(rb_tree_t *t, const str_t *name)
 {
-    tac_user *res = NULL;
-    if (!session->username.len)
-	return NULL;
-    tac_user user = {.name = session->username };
-    for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
-	if (r->usertable)
-	    res = RB_lookup(r->usertable, &user);
+    struct tac_cache_key key = {.name = *name };
+    return t ? RB_lookup(t, &key) : NULL;
+}
+
+// the MAVIS answer of the module, NULL for no module
+void *lookup_cached(rb_tree_t *t, const str_t *name, mavis_ctx *backend)
+{
+    struct tac_cache_key key = {.name = *name,.backend = backend };
+    return (t && backend) ? RB_lookup(t, &key) : NULL;
+}
+
+static tac_user *lookup_cached_user(rb_tree_t *t, const str_t *name, mavis_ctx *backend)
+{
+    tac_user *res = lookup_cached(t, name, backend);
+    if (res && res->dynamic < io_now.tv_sec) {
+	RB_search_and_delete(t, res);
+	res = NULL;
+    }
+    return res;
+}
+
+// A configured user or alias of the session realm or a parent realm wins. MAVIS answers of the module are cached in the session realm.
+static tac_user *find_user(tac_session *session, mavis_ctx *backend)
+{
+    for (tac_realm * r = session->ctx->realm; r; r = r->parent) {
+	tac_user *res = lookup_static(r->usertable, &session->username);
 	if (!res && r->aliastable) {
-	    tac_alias *a = RB_lookup(r->aliastable, &user);
+	    tac_alias alias = {.name = session->username };
+	    tac_alias *a = RB_lookup(r->aliastable, &alias);
 	    if (a)
 		res = a->user;
 	}
-	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
-	    RB_search_and_delete(r->usertable, res);
-	    res = NULL;
-	}
-	// MAVIS answers are cached in the session realm
-	if (res && res->dynamic && r != session->ctx->realm)
-	    res = NULL;
+	if (res)
+	    return res;
     }
-    return res;
+    return lookup_cached_user(session->ctx->realm->usertable, &session->username, backend);
+}
+
+tac_user *lookup_configured_user(tac_session *session)
+{
+    return session->username.len ? find_user(session, NULL) : NULL;
+}
+
+tac_user *lookup_user(tac_session *session)
+{
+    if (!session->username.len)
+	return NULL;
+    // first: the backend ACL can rewrite the user name
+    mavis_ctx *backend = session_backend(session);
+    return find_user(session, backend);
 }
 
 static tac_profile *lookup_profile(char *name, tac_realm *r)
@@ -1002,21 +1047,42 @@ static tac_net *lookup_net(char *name, tac_realm *r, tac_user *user)
     return NULL;
 }
 
-struct rad_dacl *lookup_dacl(char *name, tac_session *session)
+// The module of the session without an ACL evaluation (scripts call lookup_dacl()): the choice, else the nearest module
+// that no backend ACL guards, else NULL
+static mavis_ctx *known_backend(tac_session *session)
 {
-    struct rad_dacl *res = NULL;
-    struct rad_dacl dacl = {.name.txt = name,.name.len = strlen(name) };
-    for (tac_realm *r = session->ctx->realm; r; r = r->parent) {
-	if (!r->dacls || !(res = RB_lookup(r->dacls, &dacl)))
-	    continue;
-	if (res->dynamic && res->dynamic < io_now.tv_sec) {
-	    RB_search_and_delete(r->dacls, res);
-	    res = NULL;
-	    continue;
-	}
-	return res;
+    if (session->backend_set)
+	return session->backend;
+    for (tac_realm * r = session->ctx->realm; r; r = r->parent) {
+	if (r->mavis_backend_acl)
+	    return NULL;
+	if (r->mcx)
+	    return r->mcx;
     }
     return NULL;
+}
+
+static struct rad_dacl *lookup_cached_dacl(tac_realm *r, str_t *name, mavis_ctx *backend)
+{
+    struct rad_dacl *res = lookup_cached(r->dacls, name, backend);
+    if (res && res->dynamic < io_now.tv_sec) {
+	RB_search_and_delete(r->dacls, res);
+	res = NULL;
+    }
+    return res;
+}
+
+// a configured dACL of the session realm, then the MAVIS answer of the module there, then a configured dACL of a parent realm
+struct rad_dacl *lookup_dacl(char *name, tac_session *session)
+{
+    str_t n = {.txt = name,.len = strlen(name) };
+    tac_realm *sr = session->ctx->realm;
+    struct rad_dacl *res = lookup_static(sr->dacls, &n);
+    if (!res)
+	res = lookup_cached_dacl(sr, &n, known_backend(session));
+    for (tac_realm * r = sr->parent; r && !res; r = r->parent)
+	res = lookup_static(r->dacls, &n);
+    return res;
 }
 
 static struct mavis_timespec *lookup_timespec(char *name, tac_realm *r, tac_user *user)
@@ -3001,7 +3067,7 @@ tac_user *new_user(char *name, enum token type, tac_realm *r)
     if (type == S_mavis)
 	mem = mem_create(M_LIST);
     user = mem_alloc(mem, sizeof(tac_user));
-    str_set(&user->name, mem_strdup(mem, name), 0);
+    str_set(&user->key.name, mem_strdup(mem, name), 0);
     user->mem = mem;
     user->realm = r;
     user->dropped = 1;	// until a user table takes it
@@ -3040,7 +3106,8 @@ struct endpoint {
    tac_groups groups;
 };
 
-tac_user *lookup_endpoint(tac_session *session)
+// as find_user(), merged with the MAC groups
+static tac_user *find_endpoint(tac_session *session, mavis_ctx *backend)
 {
     if (session->username.len != 12)
 	return NULL;
@@ -3050,13 +3117,14 @@ tac_user *lookup_endpoint(tac_session *session)
     if (!check_endpoint_aggregate(session->ctx->realm, session->username.txt, session->username.len, ascii_mac))
 	memcpy(ascii_mac, session->username.txt, 13);
     tac_user *res = NULL;
-    tac_user user = {.name.txt = ascii_mac, .name.len = 12 };
+    str_t name = {.txt = ascii_mac,.len = 12 };
     u_char mac[6];
     if (is_mac)
 	mac_to_binary(ascii_mac, mac);
     for (tac_realm * r = session->ctx->realm; r && !res; r = r->parent) {
-	if (r->endpointtable)
-	    res = RB_lookup(r->endpointtable, &user);
+	res = lookup_static(r->endpointtable, &name);
+	if (!res && r == session->ctx->realm)
+	    res = lookup_cached_user(r->endpointtable, &name, backend);
 	if (is_mac && r->mactable && (!res || (res->merged_with_mactable == BISTATE_NO))) {
 	    struct endpoint *e = RB_lookup(r->mactable, mac);
 	    if (e) {
@@ -3068,7 +3136,7 @@ tac_user *lookup_endpoint(tac_session *session)
 			tac_group_add(e->groups.groups[i], res->groups, res->mem, S_endpoint);
 		} else {
 		    res = mem_alloc(session->mem, sizeof(tac_user));
-		    res->name = session->username;
+		    res->key.name = session->username;
 		    res->mem = session->mem;
 		    res->realm = session->ctx->realm;
 		    res->groups = &e->groups;
@@ -3077,15 +3145,15 @@ tac_user *lookup_endpoint(tac_session *session)
 		}
 	    }
 	}
-	if (res && res->dynamic && (res->dynamic < io_now.tv_sec)) {
-	    RB_search_and_delete(r->endpointtable, res);
-	    res = NULL;
-	}
-	// MAVIS answers are cached in the session realm
-	if (res && res->dynamic && r != session->ctx->realm)
-	    res = NULL;
     }
     return res;
+}
+
+tac_user *lookup_endpoint(tac_session *session)
+{
+    // first: the backend ACL can rewrite the user name
+    mavis_ctx *backend = session_backend(session);
+    return find_endpoint(session, backend);
 }
 
 int compare_mac(const void *a, const void *b)
@@ -3340,7 +3408,7 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
     // a rewrite in the ruleset changes the user name only if no device script did
     char rewritten = session->username_rewritten;
     str_t rewritten_s = { .txt = &rewritten, .len = 1 };
-    str_t *f[] = { &session->user->name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port,
+    str_t *f[] = { &session->user->key.name, &session->username, &session->username_orig, &session->nac_addr_ascii, &session->port,
 	&rewritten_s, &session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
 	or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
 	or_none(session->authen_method)
@@ -3666,7 +3734,7 @@ static void parse_user(struct sym *sym, tac_realm *r)
     enum token type = sym->code;
 
     if (!r->usertable)
-	r->usertable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+	r->usertable = RB_tree_new(compare_cache_key, (void (*)(void *)) free_user);
 
     sym_get(sym);
 
@@ -3694,7 +3762,7 @@ static void parse_user(struct sym *sym, tac_realm *r)
 
     tac_user *n = (tac_user *) RB_lookup(r->usertable, (void *) user);
     if (n)
-	parse_error(sym, "User '%s' already defined at line %u", user->name.txt, n->line);
+	parse_error(sym, "User '%s' already defined at line %u", user->key.name.txt, n->line);
 
     sym_get(sym);
     parse_user_attr(sym, user);
@@ -3730,7 +3798,7 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
     r->do_callcheck = BISTATE_YES;
 
     if (!r->endpointtable)
-	r->endpointtable = RB_tree_new(compare_name, (void (*)(void *)) free_user);
+	r->endpointtable = RB_tree_new(compare_cache_key, (void (*)(void *)) free_user);
 
     sym_get(sym);
 
@@ -3764,7 +3832,7 @@ static void parse_endpoint(struct sym *sym, tac_realm *r)
 
     tac_user *n = (tac_user *) RB_lookup(r->endpointtable, (void *) user);
     if (n)
-	parse_error(sym, "Endpoint '%s' already defined at line %u", user->name.txt, n->line);
+	parse_error(sym, "Endpoint '%s' already defined at line %u", user->key.name.txt, n->line);
 
     sym_get(sym);
     parse_endpoint_attr(sym, user);
@@ -4665,7 +4733,7 @@ static void parse_user_attr(struct sym *sym, tac_user *user)
 	    switch (sym->code) {
 	    case S_openbra:
 		if (!user->profile) {
-		    user->profile = new_profile(user->mem, user->name.txt, r);
+		    user->profile = new_profile(user->mem, user->key.name.txt, r);
 		    user->profile->dynamic = 1;
 		}
 		if (!user->profile->dynamic)
@@ -4761,7 +4829,7 @@ static void parse_endpoint_attr(struct sym *sym, tac_user *user)
 	    switch (sym->code) {
 	    case S_openbra:
 		if (!user->profile) {
-		    user->profile = new_profile(user->mem, user->name.txt, r);
+		    user->profile = new_profile(user->mem, user->key.name.txt, r);
 		    user->profile->dynamic = 1;
 		}
 		if (!user->profile->dynamic)
@@ -5705,21 +5773,21 @@ dacl test {
 "
 */
 
-// mem owns the new DACL; the caller puts it in r->dacls or gives it an owner
-static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, tac_realm *r, mem_t *mem)
+// mem owns the new DACL; the caller puts it in r->dacls or gives it an owner. A configured DACL has no module.
+static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, tac_realm *r, mem_t *mem, mavis_ctx *backend)
 {
-    struct rad_dacl key = { 0 };
-    str_set(&key.name, name, name_len);
+    str_t key;
+    str_set(&key, name, name_len);
     char *prefix = "ip:inacl";
     char *data = NULL;
     uint32_t version = 0;
 
     if (!r->dacls)
-	r->dacls = RB_tree_new(compare_name, free_dacl);
+	r->dacls = RB_tree_new(compare_cache_key, free_dacl);
 
-    struct rad_dacl *n = (struct rad_dacl *) RB_lookup(r->dacls, (void *) &key);
+    struct rad_dacl *n = backend ? lookup_cached(r->dacls, &key, backend) : lookup_static(r->dacls, &key);
     if (n)
-	parse_error(sym, "DACL '%s' already defined at line %u", key.name.txt, n->line);
+	parse_error(sym, "DACL '%s' already defined at line %u", key.txt, n->line);
 
     // Collect everything first: prefix, version and data may come in any order.
     parse(sym, S_openbra);
@@ -5758,7 +5826,8 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	    count++;
     struct rad_dacl *dacl = mem_alloc(mem, sizeof(struct rad_dacl) + count * sizeof(struct iovec));
     dacl->mem = mem;
-    str_set(&dacl->name, mem_strdup(mem, name), name_len);
+    str_set(&dacl->key.name, mem_strdup(mem, name), name_len);
+    dacl->key.backend = backend;
     dacl->data = data;
     str_set(&dacl->prefix, prefix, 0);
     dacl->version = version;
@@ -5789,7 +5858,7 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
 	    size_t len = dacl->prefix.len + num_len + (t - s);
 	    if (len > RADIUS_CISCO_AVPAIR_MAX)
 		parse_error(sym, "DACL '%s': entry %u is too long: \"%s%s\" and the entry have %zu bytes, the limit is %d",
-			    dacl->name.txt, dacl->nace + 1, dacl->prefix.txt, num, len, RADIUS_CISCO_AVPAIR_MAX);
+			    dacl->key.name.txt, dacl->nace + 1, dacl->prefix.txt, num, len, RADIUS_CISCO_AVPAIR_MAX);
 	    dacl->ace[dacl->nace].iov_base = s;
 	    dacl->ace[dacl->nace].iov_len = t - s;
 	    dacl->nace++;
@@ -5809,7 +5878,8 @@ static struct rad_dacl *add_dacl(char *name, size_t name_len, struct sym *sym, t
     return dacl;
 }
 
-int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
+// a MAVIS answer: the cache keeps it for the module that sent it
+int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s, mavis_ctx *backend)
 {
     mem_t *mem = mem_create(M_LIST);
     struct regex_scope scope = regex_scope_save();
@@ -5823,11 +5893,11 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
     sym->in = sym->tin = s;
     sym->len = sym->tlen = strlen(s);
     sym_init(sym);
-    struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem);
+    struct rad_dacl *dacl = add_dacl(session->username.txt, session->username.len, sym, r, mem, backend);
     // the tokens of an alias after the closing brace stay unread
     sym_free_alias_cursors(sym);
     regex_scope_restore(&scope);
-    if (r->caching_period) {
+    if (r->caching_period && backend) {
 	dacl->dynamic = io_now.tv_sec + r->caching_period;
 	RB_insert(r->dacls, dacl);
     } else
@@ -5839,7 +5909,7 @@ int parse_dacl_fmt(struct sym *sym, tac_session *session, tac_realm *r, char *s)
 static void parse_dacl(struct sym *sym, tac_realm *r)
 {
     if (!r->dacls)
-	r->dacls = RB_tree_new(compare_name, free_dacl);
+	r->dacls = RB_tree_new(compare_cache_key, free_dacl);
 
     sym_get(sym);
 
@@ -5847,7 +5917,7 @@ static void parse_dacl(struct sym *sym, tac_realm *r)
     char name[name_len + 1];
     memcpy(name, sym->buf, name_len + 1);
     sym_get(sym);
-    RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST)));
+    RB_insert(r->dacls, add_dacl(name, name_len, sym, r, mem_create(M_LIST), NULL));
 }
 
 static void radix_drop1(void *payload)
@@ -7544,6 +7614,14 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
     return m;
 }
 
+// The user that the backend ACL tests (member, ...) is a configured entry, never a MAVIS answer. A dACL download has none.
+static tac_user *backend_acl_user(tac_session *session)
+{
+    if (session->is_dacl_download)
+	return NULL;
+    return session->is_callcheck ? find_endpoint(session, NULL) : lookup_configured_user(session);
+}
+
 #ifdef WITH_PCRE2
 void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 {
@@ -7565,6 +7643,8 @@ void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 	    if (rc > 0) {
 		str_set(&session->username, mem_strndup(session->mem, outbuf, outlen), outlen);
 		session->username_rewritten = strcmp(session->username_orig.txt, session->username.txt) ? 1 : 0;
+		if (session->backend_eval)
+		    session->user = backend_acl_user(session);
 		report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting username to '%s'", session->username.txt);
 	    }
 	}
@@ -7583,7 +7663,7 @@ static tac_group *lookup_group(char *name, tac_realm *r)
     return res;
 }
 
-mavis_ctx *lookup_mcx(tac_session *session)
+static mavis_ctx *lookup_mcx(tac_session *session)
 {
     enum token verdict = S_unknown;
     tac_realm *r = session->ctx->realm;
@@ -7596,6 +7676,24 @@ mavis_ctx *lookup_mcx(tac_session *session)
 	    return r->mcx;
     }
     return NULL;
+}
+
+// The module choice of the session, also "no module": the first call makes it, before the first cache lookup.
+mavis_ctx *session_backend(tac_session *session)
+{
+    if (session->backend_set)
+	return session->backend;
+    // a call from the backend ACL (${dacl:...}) has no choice yet
+    if (session->backend_eval)
+	return NULL;
+    session->backend_eval = BISTATE_YES;
+    tac_user *user = session->user;
+    session->user = backend_acl_user(session);
+    session->backend = lookup_mcx(session);
+    session->user = user;
+    session->backend_eval = BISTATE_NO;
+    session->backend_set = BISTATE_YES;
+    return session->backend;
 }
 
 /* add name to tree, return id (globally unique) */

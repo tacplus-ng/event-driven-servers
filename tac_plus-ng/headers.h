@@ -308,9 +308,15 @@ struct ssh_key_id;
 struct tac_alias;
 typedef struct tac_alias tac_alias;
 
+// the key of the user, endpoint and dACL trees: a configured entry has no module, a MAVIS answer has the module that sent it
+struct tac_cache_key {
+    str_t name;
+    mavis_ctx *backend;
+};
+
 /* An user definition. */
 typedef struct {
-    TAC_NAME_ATTRIBUTES;
+    struct tac_cache_key key;
     char *msg;			/* message for this user */
     u_int line;			/* line number defined on */
     uint32_t serial;
@@ -358,7 +364,7 @@ struct tac_alias {
 };
 
 struct rad_dacl {
-    TAC_NAME_ATTRIBUTES;
+    struct tac_cache_key key;
     u_int line;			/* configuration file line number */
     time_t dynamic;		/* caching timeout. Always 0 for static dacls */
     tac_realm *realm;
@@ -693,6 +699,7 @@ struct tac_session {
     struct authen_data *authen_data;
     struct radius_data *radius_data;
     struct mavis_data *mavis_data;
+    mavis_ctx *backend;		/* the MAVIS module of the session, valid with backend_set, see session_backend() */
     struct pwdat *enable;
     struct autonumber *autonumber;
     tac_profile *profile;
@@ -748,6 +755,9 @@ struct tac_session {
 	BISTATE(eval_prompt_only);
 	BISTATE(flag_rule_prompt);
 	BISTATE(is_callcheck);
+	BISTATE(is_dacl_download);
+	BISTATE(backend_set);
+	BISTATE(backend_eval);
 	BISTATE(not_cacheable);	/* the ruleset tested a value that is not in the cache key, or ran an action that the cache does not keep */
     } __attribute__((__packed__));
     enum token mavisauth_res;
@@ -1015,7 +1025,7 @@ void backend_groups_end(int);
 int parse_user_profile_fmt(struct sym *, tac_user *, char *, ...)
     __attribute__((format(printf, 3, 4)));
 int parse_host_profile(struct sym *, tac_realm *, tac_host *);
-int parse_dacl_fmt(struct sym *sym, tac_session * session, tac_realm * r, char *s);
+int parse_dacl_fmt(struct sym *sym, tac_session * session, tac_realm * r, char *s, mavis_ctx * backend);
 
 void parse_log(struct sym *, tac_realm *);
 char *eval_log_format(tac_session *, struct context *, struct logfile *, struct log_item *, time_t, size_t *);
@@ -1024,6 +1034,7 @@ struct log_item *parse_log_format_inline(char *, char *, int);
 
 tac_user *new_user(char *, enum token, tac_realm *);
 int compare_name(const void *, const void *);
+int compare_cache_key(const void *, const void *);
 void free_user(tac_user *);
 void hold_session_user(tac_session *);
 void release_session_users(tac_session *);
@@ -1062,8 +1073,11 @@ void mavis_session_cancel(tac_session *);
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);
 void mavis_ctx_lookup(struct context *, void (*)(struct context *), const char *const);
 tac_user *lookup_user(tac_session *);
+tac_user *lookup_configured_user(tac_session *);
 tac_user *lookup_endpoint(tac_session *);
-mavis_ctx *lookup_mcx(tac_session *);
+mavis_ctx *session_backend(tac_session *);
+void *lookup_static(rb_tree_t *, const str_t *);
+void *lookup_cached(rb_tree_t *, const str_t *, mavis_ctx *);
 tac_realm *lookup_realm(char *, tac_realm *);
 radixtree_t *lookup_hosttree(tac_realm *);
 tac_rewrite *lookup_rewrite(char *name, tac_realm *r);

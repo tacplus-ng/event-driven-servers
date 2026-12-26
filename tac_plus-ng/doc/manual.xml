@@ -1974,6 +1974,8 @@ Password: myusername mypassword
                 checks the password. The device script, a <literal>rewrite
                 user</literal> and the user lookup use the user name of the
                 line. A line without a user name fails.</para>
+            <para>The user name of the line starts a new identity: the daemon does not keep the user, the module choice or the MAVIS results of the earlier user name of the session.
+                The daemon evaluates <literal>mavis backend acl</literal> again at the first lookup of the user name of the line.</para>
             <para>Default: <literal>augmented-enable =
                 deny</literal></para>
             <para><literal>augmented-enable</literal> will only take
@@ -2242,7 +2244,21 @@ mavis user filter = __internal__username_acl__ </screen>
             <para>An ACL in a realm without a module now controls the module of the parent realm.</para>
             <para>A deny gives no backend at all. There is no fallback to the module of a parent realm, also when the realm has its own module.</para>
             <para>A permit in a child realm stops the check of the ACL of the parent realm.</para>
-            <para>The ACL selects the module for user and dACL lookups only. A MAVIS host (device) lookup does not evaluate it and uses the module of the realm, or of the nearest parent realm that has one.</para>
+            <para>If the ACL of a realm does not permit or deny, the module of that realm does not apply. The daemon continues with the parent realm.</para>
+            <para>The ACL selects the module for user, endpoint (MAB) and dACL lookups only. A MAVIS host (device) lookup does not evaluate it and uses the module of the realm, or of the nearest parent realm that has one.</para>
+            <para>The daemon evaluates the ACL at the first lookup of the user. This also applies to a user of the configuration. The result stays until a different user name starts a new identity in the session (see <literal>augmented-enable</literal>), or until the session ends. This is also true when the result is no module.
+                A session that has no module gets only the users, endpoints and dACLs of the configuration.
+                A session uses only the cached MAVIS users, endpoints and dACLs of its module.
+                Here, the module of a realm is the chain of all <literal>mavis module</literal> declarations of that realm.</para>
+            <para>In a standard ASCII login, the first lookup occurs when the user name arrives, before the daemon asks for the password. Thus, a condition on the password in the ACL does not find a password.
+                The ASCII login with the password in the START packet (<literal>bug compatibility</literal> bit 0) and PAP have the password before the lookup.</para>
+            <para>During the ACL, conditions on the user (for example <literal>member</literal>) see only a user of the configuration (also an alias), not a cached MAVIS user.
+                After a <literal>rewrite user</literal> in the ACL, they see the user of the configuration with the new name. This is also true in a nested ACL and in the ACL of a parent realm.
+                For a MAB request, they see the endpoint of the configuration. For a dACL download, they see no user.
+                For <literal>rewritten-only</literal>, a <literal>rewrite user</literal> in the ACL is a rewrite before the lookup.
+                An EAP-TLS login does not evaluate the ACL: it uses only users of the configuration.</para>
+            <para>Before the daemon selects the module of a session (for example, in the ACL or in a device script), <literal>${dacl:</literal><emphasis>name</emphasis><literal>}</literal> uses a cached dACL from MAVIS only if no realm from the session realm to the nearest realm with a module has a backend ACL. In that case, it uses the cached dACL of that module. In other cases, it uses only a dACL of the configuration.
+                If no dACL applies, the version is the current time (seconds since 1970).</para>
           </listitem>
         </itemizedlist>
       </section>
@@ -2615,8 +2631,10 @@ backend backendtacplus
         <literal>mavis backend acl</literal> can change this choice.
         The <literal>REALM</literal> attribute of a query is the name of the session realm, also when the module is in a parent realm.
         The <literal>user backend</literal> setting of the session realm decides if the daemon asks the module for a user that the configuration does not define.
-        A cached MAVIS user belongs to the realm of the session that sent the query.
-        The daemon parses the answer in that realm. Each realm caches its own MAVIS users.
+        A cached MAVIS user belongs to the realm of the session that sent the query, and to the module chain of the realm that the session selected (all <literal>mavis module</literal> declarations of one realm).
+        The daemon parses the answer in the session realm. Each realm caches its own MAVIS users.
+        A realm can have a cached entry with the same user name for each module chain. A session uses only the entries of its module chain (see <literal>mavis backend acl</literal>).
+        This also applies to the cached MAB endpoints.
         The daemon looks for static users (<literal>user</literal> declarations in the configuration) by name in the current realm, then in each parent realm.</para>
       <para>A password change expires the cached entries of that user name in all realms.
         A pending password change prevents new cache entries for that user name in all realms.
@@ -5798,17 +5816,19 @@ mavis module = external {
       <para>In user profile context, you can then</para>
       <screen xml:space="preserve">    set radius[Cisco:Cisco-AVPair] = "ACS:CiscoSecure-Defined-ACL=${dacl:demoacl}"</screen>
       <para>which will instruct the device to query for that ACL via RADIUS.</para>
-      <para>The device will see the  <literal>demoacl</literal> portion as something like <literal>#ACSACL#demoacl-00bc614e</literal>, where the suffix is, in hexadecimal, either the manually set version number (<literal>version = 12345678</literal>, that is 0x00bc614e) or the first 4 bytes of the ACL MD5 checksum. The version is always printed as 8 hex digits, never in decimal.</para>
+      <para>The device will see the  <literal>demoacl</literal> portion as something like <literal>#ACSACL#demoacl-00bc614e</literal>, where the suffix is, in hexadecimal, either the manually set version number if it is not 0 (<literal>version = 12345678</literal>, that is 0x00bc614e) or the first 4 bytes of the ACL MD5 checksum. If the daemon finds no dACL with that name, the suffix is the current time (seconds since 1970). The version is always printed as 8 hex digits, never in decimal.</para>
       <para>MAVIS support is there, too. One of the demo scripts (<literal>mavis_tacplus-ng-demo-database.pl</literal>) shows how to handle that.
-        When the session realm has a MAVIS cache period, the daemon caches a dACL from MAVIS in that realm. The <literal>mavis cache timeout</literal> of that realm is the lifetime of the cached entry.
+        When the session realm has a MAVIS cache period, the daemon caches a dACL from MAVIS in that realm, for the module chain that the download selected. The <literal>mavis cache timeout</literal> of that realm is the lifetime of the cached entry.
         Without a cache period, the dACL from MAVIS applies only to the download that received it.
         Each dACL download asks MAVIS first, also when a cached entry is still valid, if the session realm has
         <literal>user backend = mavis</literal> and the daemon selects a MAVIS module for the lookup
         (the module of the session realm or of a parent realm, subject to <literal>mavis backend acl</literal>).
-        An ACK answer removes the cached entry immediately. A valid dACL in the ACK answer becomes the new cached entry.
-        When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires. An answer with a malformed list attribute (for example <literal>TACMEMBER</literal>) rejects the request.
+        An ACK answer without a malformed list attribute removes the cached entry of its module chain immediately. A valid dACL in the ACK answer becomes the new cached entry.
+        When MAVIS does not answer with ACK, the daemon uses the cached entry until it expires. An answer with a malformed list attribute (for example <literal>TACMEMBER</literal>) rejects the request, and the cached entry stays.
+        An ERR answer with a malformed list attribute stays a backend error: as for another answer that is not ACK, the daemon can use the cached entry or a dACL of the configuration.
         A dACL of the configuration with the same name in the session realm takes precedence over the MAVIS answer.
-        The MAVIS answer does not change the dACLs of a parent realm.</para>
+        The MAVIS answer does not change the dACLs of a parent realm.
+        A download and <literal>${dacl:...}</literal> look for the dACL in this sequence: the dACL of the configuration in the session realm, the cached dACL of the module chain of the session in the session realm, the dACL of the configuration in each parent realm.</para>
       <para>No syntax checking is done for the <literal>data</literal> argument. If you mess up on that then the device will likely reject the connection.</para>
       <para>The daemon sends each entry of <literal>data</literal> as one Cisco AV pair <literal>&lt;prefix&gt;#&lt;n&gt;=&lt;entry&gt;</literal>. The number <literal>n</literal> starts at 1. Comment lines and empty lines do not get a number.
         The value of an AV pair can have a maximum of 247 bytes. The daemon does not divide an entry into two AV pairs: a configuration with a longer entry is an error.
@@ -5865,7 +5885,7 @@ mavis module = external {
       <para>MAC addresses can also be aggregated:</para>
       <screen xml:space="preserve">    aggregate endpoint = 00:68:EB:00:00:00/FF:FF:FF:00:00:00</screen>
       <para>at realm level will map <literal>device</literal> related MAB lookups in that range to <literal>00:68:EB:00:00:00</literal>.</para>
-      <para>The aggregate covers all endpoints in its range: for a MAC address in the range, the daemon looks only for the endpoint of the base MAC address (here <literal>00:68:EB:00:00:00</literal>). An <literal>endpoint</literal> block or a group <literal>endpoint</literal> list for another MAC address in the range does not apply. With <literal>endpoint backend = mavis</literal>, the MAVIS backend gets the MAC address of the station. If the realm has a MAVIS cache period, the daemon caches the endpoint of an ACK answer for the base MAC address, and this endpoint applies to all MAC addresses in the range until it expires. The daemon does not cache another answer. A device script that rewrites the user name changes the name that the daemon compares with the range and sends to the backend.</para>
+      <para>The aggregate covers all endpoints in its range: for a MAC address in the range, the daemon looks only for the endpoint of the base MAC address (here <literal>00:68:EB:00:00:00</literal>). An <literal>endpoint</literal> block or a group <literal>endpoint</literal> list for another MAC address in the range does not apply. With <literal>endpoint backend = mavis</literal>, the MAVIS backend gets the MAC address of the station. If the realm has a MAVIS cache period, the daemon caches the endpoint of an ACK answer for the base MAC address, and this endpoint applies to all MAC addresses in the range, for the sessions that selected the same module chain, until it expires. The daemon does not cache another answer. A device script or a <literal>mavis backend acl</literal> that rewrites the user name changes the name that the daemon compares with the range and sends to the backend.</para>
     </section>
     <section>
       <title>RADIUS Dictionary</title>
