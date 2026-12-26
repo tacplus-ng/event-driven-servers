@@ -2183,25 +2183,16 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 }
 
 #ifdef WITH_PCRE2
-// a copy of in with each byte that is not ASCII as an octal escape, cut to LOG_LINE_MAX bytes; a last line feed stays
+// a copy of in with each byte that is not ASCII as an octal escape
 static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
 {
-    size_t in_len = strlen(in);
-    int lf = in_len && in[in_len - 1] == '\n';
-    char *out = mem_alloc(mem, LOG_LINE_MAX + 1), *o = out, *end = out + LOG_LINE_MAX - lf;
-    for (u_char *t = (u_char *) in; t < (u_char *) in + in_len - lf; t++) {
-	if (*t & 0x80) {
-	    if (o + 4 > end)
-		break;
+    char *out = mem_alloc(mem, 4 * strlen(in) + 1), *o = out;
+    for (u_char *t = (u_char *) in; *t; t++) {
+	if (*t & 0x80)
 	    o += sprintf(o, "\\%03o", *t);
-	} else {
-	    if (o + 1 > end)
-		break;
+	else
 	    *o++ = (char) *t;
-	}
     }
-    if (lf)
-	*o++ = '\n';
     *o = 0;
     *len = (size_t) (o - out);
     return out;
@@ -2209,11 +2200,13 @@ static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
 
 #define REWRITE_LOG_RESULT_MAX (64 * LOG_LINE_MAX)	// a larger rewrite result is an error
 
-// a copy of s cut to LOG_LINE_MAX bytes; the line feed at the end of line stays
+// a copy of s cut to LOG_LINE_MAX bytes before a UTF-8 character; the line feed at the end of line stays
 static char *cut_log_line(mem_t *mem, char *s, size_t s_len, int lf, size_t *len)
 {
     if (s_len > LOG_LINE_MAX) {
 	s_len = LOG_LINE_MAX - lf;
+	for (int i = 0; i < 3 && s_len > 0 && ((u_char) s[s_len] & 0xC0) == 0x80; i++)
+	    s_len--;
 	if (lf)
 	    s[s_len++] = '\n';
     }
@@ -2275,6 +2268,10 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	if (rc != 0)
 	    return out;
 	e = e->next;
+    }
+    if (escaped) {		// no expression matched the line with escapes
+	size_t in_len = strlen(in);
+	return cut_log_line(mem, in, in_len, in_len && in[in_len - 1] == '\n', len);
     }
     return in;
 }

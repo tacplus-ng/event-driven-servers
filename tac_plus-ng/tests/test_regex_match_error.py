@@ -573,6 +573,7 @@ class LogRewrite(DaemonTestCase):
 		rewrite /debug (a+)+$$/ x
 		rewrite /(dup .*) (secret) (\\w+)/ "$$1$$1$$1 $$2 ***"
 		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
+		rewrite /token=\\S+ (.* end)/ "token=*** $$1"
 	}
 	log masked {
 		destination = "$tmp/masked.log"
@@ -624,6 +625,17 @@ class LogRewrite(DaemonTestCase):
         self.assertNotIn("hunter2", log)
         self.assertNotIn("log rewrite error", log)
 
+    def test_result_cut_at_a_character_boundary(self):
+        """A rewrite result larger than a log line is cut before a UTF-8 character, not in it."""
+        for pad in range(3):  # each byte position of the cut in a 3-byte character
+            with self.subTest(pad=pad):
+                first = "p" * pad + "\u20ac" * 66
+                self.author("cmd-arg=dup", "cmd-arg=" + first, *["cmd-arg=" + "\u20ac" * 66] * 15, "cmd-arg=secret", "cmd-arg=hunter2")
+                self.wait_log("masked", "\tusername dup " + first)
+        with open(os.path.join(self.daemon.tmp, "masked.log"), "rb") as f:
+            log = f.read().decode("utf-8")  # strict: a cut in a character raises
+        self.assertNotIn("hunter2", log)
+
     def test_match_error(self):
         """A rewrite that stops with an error writes a fixed text with the device and the session in place of the line."""
         r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
@@ -637,6 +649,22 @@ class LogRewrite(DaemonTestCase):
         self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
         self.wait_log("masked", r"AUTH alice [secret 1 *** \300\200 \377")
         self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+
+    def test_escaped_line_larger_than_a_log_line(self):
+        """The rewrite runs on the whole line with escapes, also when it is larger than a log line; the cut comes after it."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="token=hunter2 " + "\udcff" * 2100 + " end")
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        self.wait_log("masked", r"AUTH alice [token=*** \377\377")
+        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+
+    def test_escaped_line_without_a_match(self):
+        """A line with escapes that no expression changes is cut to a log line too."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="plain " + "\udcff" * 2100)
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        log = self.wait_log("masked", r"AUTH alice [plain \377\377")
+        line = [l for l in log.splitlines(keepends=True) if "AUTH alice [plain" in l][0]
+        self.assertTrue(line.endswith("\n"), line[-100:])
+        self.assertLessEqual(len(re.sub(r"^\S+ \S+ \S+ ", "", line).rstrip("\n")), 8000)
 
 
 @needs_loopback_net
