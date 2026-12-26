@@ -102,6 +102,11 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
 
 struct common_data common_data = { 0 };
 
+#ifdef WITH_PCRE2
+// no PCRE2_MATCH_INVALID_UTF: with it, "." and [^...] do not match a byte that is not UTF-8, so a deny regex can miss
+#define REGEX_PCRE_FLAGS_CASELESS (PCRE2_CASELESS | PCRE2_UTF)
+#endif
+
 void init_common_data(void)
 {
     common_data.syslog_facility = LOG_UUCP;
@@ -143,7 +148,7 @@ void init_common_data(void)
     common_data.scm_send_msg = scm_send_msg;
     common_data.scm_recv_msg = scm_recv_msg;
 #ifdef WITH_PCRE2
-    common_data.regex_pcre_flags = PCRE2_CASELESS | PCRE2_UTF;
+    common_data.regex_pcre_flags = REGEX_PCRE_FLAGS_CASELESS;
 #endif
     common_data.regex_posix_flags = REG_ICASE;
     common_data.cleanup_interval = 2;	/* seconds, used to be 60 */
@@ -774,7 +779,7 @@ void sym_get(struct sym *sym)
 	common_data.regex_match_case >>= 1;
 	if (common_data.regex_match_case & 1LL) {
 #ifdef WITH_PCRE2
-	    common_data.regex_pcre_flags = PCRE2_CASELESS | PCRE2_UTF;
+	    common_data.regex_pcre_flags = REGEX_PCRE_FLAGS_CASELESS;
 #endif
 	    common_data.regex_posix_flags = REG_ICASE;
 	} else {
@@ -798,7 +803,7 @@ void sym_get(struct sym *sym)
 	} else {
 	    common_data.regex_match_case |= 1UL;
 #ifdef WITH_PCRE2
-	    common_data.regex_pcre_flags = PCRE2_CASELESS | PCRE2_UTF;
+	    common_data.regex_pcre_flags = REGEX_PCRE_FLAGS_CASELESS;
 #endif
 	    common_data.regex_posix_flags = REG_ICASE;
 	}
@@ -2549,6 +2554,13 @@ static uint32_t ovector_count = 0;
 static int pcre_res = 0;
 static PCRE2_SPTR8 pcre_arg = NULL;
 #endif
+static int cond_match_error = 0;	// a regex of the condition stopped with an error: the script cannot decide
+
+static void mavis_cond_match_error(mavis_ctx *mcx, struct mavis_cond *m, char *error)
+{
+    report_cfg_error(LOG_ERR, ~0, "%s/line %u: regex '%s': %s, the answer fails", mcx->identity_source_name, m->line, m->s.rhs_txt, error);
+    cond_match_error = 1;
+}
 
 static int mavis_cond_eval_res(mavis_ctx *mcx, struct mavis_cond *m, int res)
 {
@@ -2610,7 +2622,15 @@ static int mavis_cond_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_cond *m)
     case S_regex:
 	if (!(v = av_get(ac, (int) (long) m->s.lhs)))
 	    return mavis_cond_eval_res(mcx, m, 0);
-	return !regexec((regex_t *) m->s.rhs, v, 0, NULL, 0);
+	{
+	    int rc = regexec((regex_t *) m->s.rhs, v, 0, NULL, 0);
+	    if (rc && rc != REG_NOMATCH) {
+		char buffer[256];
+		regerror(rc, (regex_t *) m->s.rhs, buffer, sizeof(buffer));
+		mavis_cond_match_error(mcx, m, buffer);
+	    }
+	    return mavis_cond_eval_res(mcx, m, !rc);
+	}
     case S_slash:
 #ifdef WITH_PCRE2
 	if (!(v = av_get(ac, (int) (long) m->s.lhs)))
@@ -2622,8 +2642,11 @@ static int mavis_cond_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_cond *m)
 	match_data = pcre2_match_data_create_from_pattern((pcre2_code *) m->s.rhs, NULL);
 	pcre_arg = (PCRE2_SPTR8) v;
 	pcre_res = mypcre2_match((pcre2_code *) m->s.rhs, pcre_arg, (PCRE2_SIZE) strlen(v), 0, 0, match_data, NULL);
-	if (pcre_res < 0 && pcre_res != PCRE2_ERROR_NOMATCH)
-	    report_cfg_error(LOG_INFO, ~0, "PCRE2 matching error: %d", pcre_res);
+	if (pcre_res < 0 && pcre_res != PCRE2_ERROR_NOMATCH) {
+	    PCRE2_UCHAR buffer[256];
+	    pcre2_get_error_message(pcre_res, buffer, sizeof(buffer));
+	    mavis_cond_match_error(mcx, m, (char *) buffer);
+	}
 	ovector = pcre2_get_ovector_pointer(match_data);
 	ovector_count = pcre2_get_ovector_count(match_data);
 	res = -1 < pcre_res;
@@ -2822,12 +2845,19 @@ static enum token mavis_script_eval_r(mavis_ctx *mcx, av_ctx *ac, struct mavis_a
 	}
     case S_eval:
 	mavis_cond_eval(mcx, ac, m->a.c);
+	if (cond_match_error) {
+	    av_refuse_answer(ac);
+	    return S_return;
+	}
 	break;
     case S_if:
-	if (mavis_cond_eval(mcx, ac, m->a.c)) {
+	if (mavis_cond_eval(mcx, ac, m->a.c) && !cond_match_error) {
 	    r = mavis_script_eval_r(mcx, ac, m->b.a);
 	    if (r != S_unknown)
 		return r;
+	} else if (cond_match_error) {
+	    av_refuse_answer(ac);
+	    return S_return;
 	} else if (m->c.a) {
 	    if (common_data.debug & DEBUG_ACL_FLAG)
 		fprintf(stderr, "%s/line %u: [%s]\n", mcx->identity_source_name, m->line, codestring[S_else].txt);
@@ -2957,6 +2987,7 @@ enum token mavis_script_eval(mavis_ctx *mcx, av_ctx *ac, struct mavis_action *m)
     pcre_res = 0;
     pcre_arg = NULL;
 #endif
+    cond_match_error = 0;
     return mavis_script_eval_r(mcx, ac, m);
 }
 

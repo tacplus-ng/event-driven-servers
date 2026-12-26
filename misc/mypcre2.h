@@ -4,5 +4,7 @@
 
 pcre2_code *mypcre2_compile(PCRE2_SPTR pattern, PCRE2_SIZE length, uint32_t options, int *errorcode, PCRE2_SIZE *erroroffset, pcre2_compile_context *ccontext);
 int mypcre2_match(const pcre2_code *code, PCRE2_SPTR subject, PCRE2_SIZE length, PCRE2_SIZE startoffset, uint32_t options, pcre2_match_data *match_data, pcre2_match_context *mcontext);
+// pcre2_substitute() from offset 0 with its own match data, again without the JIT after PCRE2_ERROR_JIT_STACKLIMIT
+int mypcre2_substitute(const pcre2_code *code, PCRE2_SPTR subject, PCRE2_SIZE length, uint32_t options, PCRE2_SPTR replacement, PCRE2_UCHAR *out, PCRE2_SIZE *outlen);
 #endif
 

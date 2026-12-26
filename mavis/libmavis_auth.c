@@ -44,6 +44,12 @@ static int mavis_recv_out(mavis_ctx * mcx, av_ctx ** ac)
 
     DebugIn(DEBUG_AV);
 
+    // a refused answer stays refused
+    if (av_answer_refused(*ac)) {
+	DebugOut(DEBUG_AV);
+	return MAVIS_FINAL;
+    }
+
     if (in_result || (!in_dbpass && !in_dbcertsubj)) {
 	av_set(*ac, AV_A_RESULT, AV_V_RESULT_NOTFOUND);
 	DebugOut(DEBUG_AV);

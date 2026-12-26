@@ -448,6 +448,21 @@ void av_list_refuse(av_ctx *ac, int av_attribute, char *who)
     }
 }
 
+// The answer fails, also an ERR answer, as one with a malformed list: the scripts and modules after this one, and the
+// application, refuse it
+void av_refuse_answer(av_ctx *ac)
+{
+    av_set(ac, AV_A_TACMEMBER, "\n");
+    av_set(ac, AV_A_RESULT, AV_V_RESULT_FAIL);
+}
+
+// 1 if the answer is refused: a FAIL with a malformed list, see av_refuse_answer()
+int av_answer_refused(av_ctx *ac)
+{
+    char *r = av_get(ac, AV_A_RESULT);
+    return r && !strcmp(r, AV_V_RESULT_FAIL) && av_lists_check(ac) > -1;
+}
+
 // Make the list in av_attribute malformed and the answer a FAIL, also an ERR answer; a list never has a LF, so its
 // readers refuse it too
 void av_list_set_malformed(av_ctx *ac, int av_attribute, char *who)
@@ -850,32 +865,62 @@ void mavis_detach(void)
     fcntl(1, F_SETFD, fcntl(1, F_GETFD, 0) | FD_CLOEXEC);
 }
 
-static int is_print(char *text, size_t len, size_t *wlen)
+// the length of the valid UTF-8 character at text (RFC 3629: no overlong form, no surrogate, not above U+10FFFF), 0 for none
+static size_t utf8_char_len(u_char *t, size_t len)
 {
-    /* Returns TRUE for printable one-byte characters and valid
-     * UTF-8 multi-byte characters. An alternative would be to
-     * use iswprint(3), but I didn't get that to work correctly.
-     */
-    *wlen = 0;
-    if (len > 0 && ((*text & 0x80) == 0x00)) {
-	*wlen = 1;
-	return isprint(*text);
-    }
-    if (len > 1 && (*text & 0xE0) == 0xC0)
-	*wlen = 2;
-    else if (len > 2 && (*text & 0xF0) == 0xE0)
-	*wlen = 3;
-    else if (len > 3 && (*text & 0xF8) == 0xF0)
-	*wlen = 4;
-    else
+    u_char lo = 0x80, hi = 0xBF;	// the range of the second byte
+    size_t wlen;
+    if (len > 0 && t[0] < 0x80)
+	return 1;
+    if (len > 1 && t[0] >= 0xC2 && t[0] <= 0xDF)
+	wlen = 2;
+    else if (len > 2 && t[0] >= 0xE0 && t[0] <= 0xEF) {
+	wlen = 3;
+	if (t[0] == 0xE0)
+	    lo = 0xA0;
+	else if (t[0] == 0xED)
+	    hi = 0x9F;
+    } else if (len > 3 && t[0] >= 0xF0 && t[0] <= 0xF4) {
+	wlen = 4;
+	if (t[0] == 0xF0)
+	    lo = 0x90;
+	else if (t[0] == 0xF4)
+	    hi = 0x8F;
+    } else
 	return 0;
 
-    for (size_t i = 1; i < *wlen; i++) {
-	text++;
-	if ((*text & 0xC0) != 0x80)
+    if (t[1] < lo || t[1] > hi)
+	return 0;
+    for (size_t i = 2; i < wlen; i++)
+	if ((t[i] & 0xC0) != 0x80)
 	    return 0;
+    return wlen;
+}
+
+// TRUE for a printable ASCII character and a valid UTF-8 character
+static int is_print(char *text, size_t len, size_t *wlen)
+{
+    *wlen = utf8_char_len((u_char *) text, len);
+    if (*wlen == 1)
+	return isprint((u_char) * text);
+    return *wlen ? -1 : 0;
+}
+
+size_t escape_invalid_utf8(char *dest, char *src, size_t n)
+{
+    char *d = dest;
+    while (n) {
+	size_t wlen = utf8_char_len((u_char *) src, n);
+	if (wlen) {
+	    memcpy(d, src, wlen);
+	    d += wlen, src += wlen, n -= wlen;
+	} else {
+	    d += sprintf(d, "\\%03o", (u_char) * src);
+	    src++, n--;
+	}
     }
-    return -1;
+    *d = 0;
+    return (size_t) (d - dest);
 }
 
 size_t ememcpy(char *dest, char *src, size_t n, size_t remaining)

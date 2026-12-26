@@ -24,3 +24,18 @@ int mypcre2_match(const pcre2_code *code, PCRE2_SPTR subject, PCRE2_SIZE length,
 	}
 	return res;
 }
+
+int mypcre2_substitute(const pcre2_code *code, PCRE2_SPTR subject, PCRE2_SIZE length, uint32_t options, PCRE2_SPTR replacement, PCRE2_UCHAR *out, PCRE2_SIZE *outlen)
+{
+	pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(code, NULL);
+	if (!match_data)
+		return PCRE2_ERROR_NOMEMORY;
+	PCRE2_SIZE size = *outlen;
+	int res = pcre2_substitute(code, subject, length, 0, options, match_data, NULL, replacement, PCRE2_ZERO_TERMINATED, out, outlen);
+	if (res == PCRE2_ERROR_JIT_STACKLIMIT) {
+		*outlen = size;
+		res = pcre2_substitute(code, subject, length, 0, options | PCRE2_NO_JIT, match_data, NULL, replacement, PCRE2_ZERO_TERMINATED, out, outlen);
+	}
+	pcre2_match_data_free(match_data);
+	return res;
+}

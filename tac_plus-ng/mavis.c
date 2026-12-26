@@ -368,6 +368,12 @@ void mavis_lookup(tac_session *session, void (*f)(tac_session *), const char *co
 	}
     }
 
+    if (session->username_rewrite_error) {	// the name that the rewrite did not map can be another user
+	report(session, LOG_ERR, ~0, "username '%s' not rewritten, no MAVIS request", session->username.txt);
+	f(session);
+	return;
+    }
+
     // A CHAP or MS-CHAP reply only confirms the response: the session keeps its user, also if the cache drops it.
     if ((!strcmp(type, AV_V_TACTYPE_CHAP) || !strcmp(type, AV_V_TACTYPE_MSCHAP)) && session->user && session->user->dynamic
 	&& session->user->name.len == session->username.len && !strcmp(session->user->name.txt, session->username.txt))
@@ -1197,6 +1203,12 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 	return;
 
     if ((session->ctx->realm->mavis_userdb != TRISTATE_YES) && !session->user) {
+	f(session);
+	return;
+    }
+
+    if (session->username_rewrite_error) {
+	report(session, LOG_ERR, ~0, "username '%s' not rewritten, no MAVIS request", session->username.txt);
 	f(session);
 	return;
     }

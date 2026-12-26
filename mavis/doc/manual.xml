@@ -579,6 +579,10 @@ admin:whatever:10000:10001,10002:real:/home/customers:/admin</screen>
         faster processing of subsequent queries for the same data. For most
         applications, it has to be loaded <emphasis>after</emphasis> the auth
         module.</para>
+        <para>The module does not keep a refused answer: a FAIL with a
+        malformed list, for example after a match error of a filter
+        <emphasis>regex</emphasis> or of a script. Thus the next request for
+        the user goes to the modules after the cache module again.</para>
         <section>
           <title>Configuration directives</title>
           <para>Available configuration directives are:</para>
@@ -983,6 +987,14 @@ cache expire FTP = 0</screen>
           </itemizedlist>
           <para>(<emphasis>regex</emphasis> syntax in these examples is PCRE,
           but standard POSIX will work, too.)</para>
+          <para>If the match of a filter <emphasis>regex</emphasis> stops
+          with an error (for example at the match limit of PCRE2, or with
+          <literal>regex-match-case = no</literal> at a byte that is not
+          UTF-8), the filter
+          cannot decide about the group, and the answer fails as an answer
+          with a malformed list: also a backend error fails, and the
+          application, the scripts and the modules after it refuse the
+          answer.</para>
         </section>
       </section>
       <section>
@@ -1803,6 +1815,20 @@ id = ftpd {
           <emphasis>regex</emphasis> causes a parse error. The same limit
           applies to the POSIX regular expressions of the
           <literal>groups</literal> module.</para>
+          <para>With <literal>regex-match-case = no</literal>, a PCRE
+          <emphasis>regex</emphasis> matches UTF-8 characters. If the value
+          has a byte that is not part of a UTF-8 character, the match stops
+          with an error. If the match stops with an error (for example at a
+          byte that is not UTF-8, or at the match limit of PCRE2), the script
+          cannot decide: the script stops as with
+          <literal>return</literal>, and the answer fails as an answer with a
+          malformed list. Also a backend error fails, and the application,
+          the scripts and the modules after it refuse the answer. This
+          applies to <literal>if</literal> and
+          <literal>eval</literal>. In <literal>script interim</literal>,
+          the module itself then processes the refused answer, as without
+          the script. For example, the <emphasis>limit</emphasis> module
+          counts it as a failed login.</para>
         </listitem>
         <listitem>
           <para>

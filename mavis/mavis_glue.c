@@ -194,8 +194,11 @@ static int Mavis_send(mavis_ctx * mcx, av_ctx ** ac)
 	    script_verdict = mavis_script_eval(mcx, *ac, mcx->script_interim);
 	switch (script_verdict) {
 	case S_skip:
-	case S_return:		// as in Mavis_recv(): no mavis_recv_out(), but "script out" runs
 	    break;
+	case S_return:		// as in Mavis_recv(): no mavis_recv_out(), but "script out" runs
+	    if (!av_answer_refused(*ac))
+		break;
+	    /* FALLTHROUGH: a refused answer goes through mavis_recv_out() as without "script interim" (a limit module counts it) */
 	default:
 	    result = mavis_recv_out(mcx, ac);
 	    result = fixup_result(mcx, ac, result);
@@ -255,7 +258,9 @@ static int Mavis_recv(mavis_ctx * mcx, av_ctx ** ac, void *app_ctx)
 	case S_skip:
 	    goto bye;
 	case S_return:
-	    goto bye2;
+	    if (!av_answer_refused(*ac))
+		goto bye2;
+	    /* FALLTHROUGH: as in Mavis_send() */
 	default:;
 	}
     }

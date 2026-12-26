@@ -3657,7 +3657,14 @@ void eval_ruleset_prompt(tac_session *session)
 	return;
     session->flag_rule_prompt = BISTATE_YES;
     session->eval_prompt_only = BISTATE_YES;
+    // the prompt pass selects a prompt only: a regex match error in it selects no prompt and does not decide about access
+    int bad_backend_data = session->bad_backend_data;
+    char *password_prompt = session->password_prompt;
+    session->bad_backend_data = 0;
     eval_ruleset_prompt_r(session, session->ctx->realm, session->ctx->realm->script_realm_parent_first);
+    if (session->bad_backend_data)
+	session->password_prompt = password_prompt;
+    session->bad_backend_data = bad_backend_data;
     session->eval_prompt_only = BISTATE_NO;
 }
 
@@ -6580,6 +6587,13 @@ static int tac_script_cond_eval_res(tac_session *session, struct mavis_cond *m, 
     return res;
 }
 
+// a regex that stops with an error cannot decide: the "if" denies, and an access decision fails
+static void tac_mavis_cond_match_error(tac_session *session, struct mavis_cond *m, char *error)
+{
+    report(session, LOG_ERR, ~0, "line %u: regex '%s': %s", m->line, m->s.rhs_txt, error);
+    session->bad_backend_data = 1;
+}
+
 static int tac_mavis_cond_compare(tac_session *session, struct mavis_cond *m, char *name, size_t name_len)
 {
     char mac[13];
@@ -6598,10 +6612,22 @@ static int tac_mavis_cond_compare(tac_session *session, struct mavis_cond *m, ch
 	res = mypcre2_match((pcre2_code *) m->s.rhs, (PCRE2_SPTR) name, (PCRE2_SIZE) name_len, 0, 0, match_data, NULL);
 	pcre2_match_data_free(match_data);
 	hint = "pcre2";
+	if (res < 0 && res != PCRE2_ERROR_NOMATCH) {
+	    PCRE2_UCHAR buffer[256];
+	    pcre2_get_error_message(res, buffer, sizeof(buffer));
+	    tac_mavis_cond_match_error(session, m, (char *) buffer);
+	}
 #endif
 	res = -1 < res;
-    } else
-	res = !regexec((regex_t *) m->s.rhs, name, 0, NULL, 0);
+    } else {
+	int rc = regexec((regex_t *) m->s.rhs, name, 0, NULL, 0);
+	if (rc && rc != REG_NOMATCH) {
+	    char buffer[256];
+	    regerror(rc, (regex_t *) m->s.rhs, buffer, sizeof(buffer));
+	    tac_mavis_cond_match_error(session, m, buffer);
+	}
+	res = !rc;
+    }
     if (m->s.token == S_password && !(session->debug & DEBUG_USERINPUT_FLAG))
 	name = "<hidden>";
     report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, " %s: '%s' <=> '%s' = %d", hint, m->s.rhs_txt, name, res);
@@ -6944,7 +6970,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 }
 
 #ifdef WITH_PCRE2
-void tac_rewrite_user(tac_session *, tac_rewrite *);
+int tac_rewrite_user(tac_session *, tac_rewrite *);
 #endif
 
 struct rad_dict_attr;
@@ -7185,7 +7211,10 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
     case S_rewrite:{
 	    str_t username = session->username;
 	    int rewritten = session->username_rewritten;
-	    tac_rewrite_user(session, (tac_rewrite *) m->b.v);
+	    if (tac_rewrite_user(session, (tac_rewrite *) m->b.v)) {
+		report(DEBACL, " line %u: [%s] failed, deny", m->line, codestring[m->code].txt);
+		return S_deny;
+	    }
 	    // a hit sets user.original again (username_orig_set), but not a new user name or the rewrite flag
 	    if (level == S_ruleset && (rewritten != session->username_rewritten || username.len != session->username.len
 				       || memcmp(username.txt, session->username.txt, username.len)))
@@ -7545,10 +7574,15 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 }
 
 #ifdef WITH_PCRE2
-void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
+// -1: a rewrite expression stopped with an error, and the request fails
+int tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 {
     if (!session->username_orig.txt)
 	session->username_orig = session->username;
+    if (session->username_rewrite_error)
+	return -1;
+    if (!session->username.txt)	// no name to rewrite (RADIUS without User-Name)
+	return 0;
 
     if (!session->username_rewritten) {
 	tac_rewrite_expr *e = rewrite->expr;
@@ -7557,11 +7591,16 @@ void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 	    PCRE2_SPTR replacement = e->replacement;
 	    PCRE2_UCHAR outbuf[1024];
 	    PCRE2_SIZE outlen = sizeof(outbuf);
-	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-	    rc = pcre2_substitute(e->code, (PCRE2_SPTR8) session->username.txt,
-				  PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL, replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
-	    pcre2_match_data_free(match_data);
+	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username.txt, session->username.len, PCRE2_SUBSTITUTE_EXTENDED, replacement, outbuf, &outlen);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username.txt, rc);
+	    if (rc < 0) {	// the profile cannot map the name: no backend request and no permit for the session
+		PCRE2_UCHAR buffer[256];
+		pcre2_get_error_message(rc, buffer, sizeof(buffer));
+		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the user name is not rewritten", e->name, (char *) buffer);
+		session->bad_backend_data = 1;
+		session->username_rewrite_error = 1;
+		return -1;
+	    }
 	    if (rc > 0) {
 		str_set(&session->username, mem_strndup(session->mem, outbuf, outlen), outlen);
 		session->username_rewritten = strcmp(session->username_orig.txt, session->username.txt) ? 1 : 0;
@@ -7569,6 +7608,7 @@ void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 	    }
 	}
     }
+    return 0;
 }
 #endif
 

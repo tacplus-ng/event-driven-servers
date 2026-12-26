@@ -233,10 +233,15 @@ void send_author_reply_final(tac_session *session, u_char status, char *msg, cha
 {
     if (session->bad_backend_data) {
 	if (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL) {
-	    report(session, LOG_ERR, ~0, "user %s: malformed backend data, authorization fails", session->username.txt);
+	    report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, authorization fails", session->username.txt);
 	    status = TAC_PLUS_AUTHOR_STATUS_FAIL;
 	}
 	arg_cnt = 0;
+    }
+    if (session->username_rewrite_error && status == TAC_PLUS_AUTHOR_STATUS_ERROR) {
+	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authorization fails", session->username.txt);
+	status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+	msg = NULL, data = NULL;
     }
     if (!author_args_fit(session, arg_cnt, args)) {
 	if (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)
@@ -396,8 +401,13 @@ static int delay_packet(struct context *, tac_pak *, int);
 void send_authen_reply(tac_session *session, int status, char *msg, int msg_len, u_char *data, int data_len, u_char flags)
 {
     if (session->bad_backend_data && status == TAC_PLUS_AUTHEN_STATUS_PASS) {
-	report(session, LOG_ERR, ~0, "user %s: malformed backend data, authentication fails", session->username.txt);
+	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, authentication fails", session->username.txt);
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
+    }
+    if (session->username_rewrite_error && (status == TAC_PLUS_AUTHEN_STATUS_ERROR || status == TAC_PLUS_AUTHEN_STATUS_FOLLOW)) {
+	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authentication fails", session->username.txt);
+	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
+	msg = NULL, msg_len = 0, data = NULL, data_len = 0;
     }
     if (data && !data_len)
 	data_len = (int) strlen((char *) data);
@@ -463,16 +473,9 @@ static void set_response_authenticator(tac_session *session, rad_pak_hdr *pak)
 
 #define MAXIMUM_QUEUED_PACKETS 64
 
-static int rad_send_reply(tac_session *session, u_char status)
+// sends the attributes in session->radius_data as they are
+static int rad_queue_reply(tac_session *session, u_char status)
 {
-    if (session->bad_backend_data && status != RADIUS_CODE_ACCESS_REJECT && status != RADIUS_CODE_ACCOUNTING_RESPONSE) {
-	report(session, LOG_ERR, ~0, "user %s: malformed backend data, access is rejected", session->username.txt);
-	status = RADIUS_CODE_ACCESS_REJECT;
-    }
-    if (session->bad_backend_data) {
-	memset(session->radius_data->data, 0, sizeof(session->radius_data->data));
-	session->radius_data->data_len = 0;
-    }
     tac_pak *pak = new_rad_pak(session, status);
 
     if ((common_data.debug | session->ctx->debug) & DEBUG_PACKET_FLAG)
@@ -493,6 +496,19 @@ static int rad_send_reply(tac_session *session, u_char status)
     io_set_o(session->ctx->io, session->ctx->sock);
     cleanup_session(session, 1);
     return 0;
+}
+
+static int rad_send_reply(tac_session *session, u_char status)
+{
+    if (session->bad_backend_data && status != RADIUS_CODE_ACCESS_REJECT && status != RADIUS_CODE_ACCOUNTING_RESPONSE) {
+	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, access is rejected", session->username.txt);
+	status = RADIUS_CODE_ACCESS_REJECT;
+    }
+    if (session->bad_backend_data) {
+	memset(session->radius_data->data, 0, sizeof(session->radius_data->data));
+	session->radius_data->data_len = 0;
+    }
+    return rad_queue_reply(session, status);
 }
 
 void rad_send_authen_reply(tac_session *session, u_char status, char *msg)
@@ -793,6 +809,13 @@ void rad_send_eap_reply(tac_session *session, u_char code, const u_char *eap, si
 	return;
     }
 
+    // the request fails (a regex match error, or malformed backend data): an EAP-Failure without the profile attributes
+    if (session->bad_backend_data) {
+	if (code != RADIUS_CODE_ACCESS_REJECT)
+	    report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, access is rejected", session->username.txt);
+	goto best_effort;
+    }
+
     if (state_len > EAP_MAX_RADIUS_ATTR)
 	state_len = 0;		/* cannot encode a longer RADIUS State */
 
@@ -886,7 +909,7 @@ best_effort:
 	    *q++ = (u_char) failure_len;
 	    memcpy(q, failure, sizeof(failure));
 	    rd->data_len = proxy_len + failure_len;
-	    if (rad_send_reply(session, RADIUS_CODE_ACCESS_REJECT))
+	    if (rad_queue_reply(session, RADIUS_CODE_ACCESS_REJECT))
 		cleanup(session->ctx, session->ctx->sock);
 	} else
 	    cleanup_session(session, 1);

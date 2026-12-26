@@ -327,6 +327,8 @@ int av_lists_check(av_ctx *);
 int av_list_attribute(int);
 void av_list_append(av_ctx *, int, char *);
 void av_list_refuse(av_ctx *, int, char *);
+void av_refuse_answer(av_ctx *);
+int av_answer_refused(av_ctx *);
 void av_list_set_malformed(av_ctx *, int, char *);
 int av_wire_to_array(av_ctx *, char *, size_t);
 #define av_unset(A,B) av_set(A,B, NULL)
@@ -521,6 +523,8 @@ rb_tree_t *init_timespec(void);
 
 char *escape_string(char *, size_t, char *, size_t *);
 size_t ememcpy(char *, char *, size_t, size_t);
+// copies n bytes; each byte that starts no valid UTF-8 character becomes \ooo; dest has room for 4 * n + 1 bytes
+size_t escape_invalid_utf8(char *dest, char *src, size_t n);
 
 int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);
