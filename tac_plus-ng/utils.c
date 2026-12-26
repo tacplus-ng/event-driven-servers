@@ -2275,8 +2275,8 @@ static int log_filter_drops(tac_session *session, struct mavis_action *filter)
     session->bad_backend_data = 0;
     session->username_rewrite_error = 0;
     int drop = tac_script_eval_r(session, filter, S_realm) == S_deny && !session->bad_backend_data;
-    if (session->username.txt == username)	// a filter that did not change the user name leaves user.original as it was
-	session->username_orig = username_orig;
+    if (session->username.txt == username || (session->username.txt && username && !strcmp(session->username.txt, username)))
+	session->username_orig = username_orig;	// a filter that did not change the user name leaves user.original as it was
     session->bad_backend_data = bad_backend_data;
     session->username_rewrite_error = username_rewrite_error;
     return drop;

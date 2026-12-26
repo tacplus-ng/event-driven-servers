@@ -935,7 +935,7 @@ class RewriteUserInLogFilterKeepsOriginal(DaemonTestCase):
 
 
 class RewriteUserInLogFilterNoMatch(DaemonTestCase):
-    """A user rewrite in a log filter that does not change the name does not set user.original for the next attempt."""
+    """A user rewrite in a log filter that does not change the name (no match, or the same name) does not set user.original."""
 
     CONFIG = Stub.module(childs=(1, 1)) + """
 	user backend = mavis
@@ -944,11 +944,17 @@ class RewriteUserInLogFilterNoMatch(DaemonTestCase):
 	acl first { if (user.original == "carol") deny permit }
 	mavis user filter = first
 	rewrite nomatch { rewrite /^zzz$$/ x }
+	rewrite same { rewrite /^carol$$/ carol }
 	log filtered {
 		destination = "$tmp/filtered.log"
 		filter { rewrite user = nomatch permit }
 	}
+	log same {
+		destination = "$tmp/same.log"
+		filter { rewrite user = same permit }
+	}
 	authentication log = filtered
+	authentication log = same
 	profile shell { script { permit } }
 	ruleset { rule { script { profile = shell permit } } }
 """
@@ -968,6 +974,12 @@ class RewriteUserErrorIsNoError(DaemonTestCase):
 	rewrite backtrack { rewrite /(a+)+$$/ x }
 	acl mfa { rewrite user = backtrack deny }
 	mavis mfa acl = mfa
+	rewrite nomatch { rewrite /^zzz$$/ x }
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { rewrite user = nomatch permit }
+	}
+	authentication log = filtered
 	user refused { password login = error password pap = login }
 	user "%s" { password login = error password pap = login }
 	profile shell { script { permit } }
@@ -977,6 +989,8 @@ class RewriteUserErrorIsNoError(DaemonTestCase):
     def test_login(self):
         self.assertEqual(self.connect().pap("refused", "pw").status_name, "ERROR")
         self.assertEqual(self.connect().pap(BACKTRACK, "pw").status_name, "FAIL")
+        # the log filter runs after the rewrite error: it writes the line, and the error stays for the reply
+        self.wait_log("filtered", "\t%s\t" % BACKTRACK)
 
 
 class MfaUserFilter(DaemonTestCase):
