@@ -627,14 +627,14 @@ class LogRewrite(DaemonTestCase):
 
     def test_result_cut_at_a_character_boundary(self):
         """A rewrite result larger than a log line is cut before a UTF-8 character, not in it."""
-        for pad in range(3):  # each byte position of the cut in a 3-byte character
+        for pad in (1, 2, 3):  # the argument before $1 moves the cut by 2, 3 and 4 bytes: each byte of a 3-byte character
             with self.subTest(pad=pad):
-                first = "p" * pad + "\u20ac" * 66
-                self.author("cmd-arg=dup", "cmd-arg=" + first, *["cmd-arg=" + "\u20ac" * 66] * 15, "cmd-arg=secret", "cmd-arg=hunter2")
-                self.wait_log("masked", "\tusername dup " + first)
-        with open(os.path.join(self.daemon.tmp, "masked.log"), "rb") as f:
-            log = f.read().decode("utf-8")  # strict: a cut in a character raises
-        self.assertNotIn("hunter2", log)
+                self.author("cmd-arg=" + "p" * pad, "cmd-arg=dup", *["cmd-arg=" + "\u20ac" * 66] * 16, "cmd-arg=secret", "cmd-arg=hunter2")
+                self.wait_log("masked", "\tusername %s dup \u20ac" % ("p" * pad))
+                with open(os.path.join(self.daemon.tmp, "masked.log"), "rb") as f:
+                    line = [l for l in f.read().splitlines() if b"\tusername %s dup " % (b"p" * pad) in l][0]
+                line.decode("utf-8")  # strict: a cut in a character raises
+                self.assertNotIn(b"hunter2", line)
 
     def test_match_error(self):
         """A rewrite that stops with an error writes a fixed text with the device and the session in place of the line."""
