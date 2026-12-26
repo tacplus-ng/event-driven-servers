@@ -563,6 +563,43 @@ class RadiusDenyRegex(DaemonTestCase):
 
 
 @needs_loopback_net
+class RadiusRewriteWithoutUserName(DaemonTestCase):
+    """A RADIUS request without User-Name has no name to rewrite: the device script and a log filter keep it."""
+
+    UDP = True
+    CONFIG = """
+	include = "%s"
+	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = radsecret
+		script { rewrite user = tenant }
+	}
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { rewrite user = tenant permit }
+		radius.access format = "RAD $${user}"
+	}
+	radius.access log = filtered
+""" % eap.DICTIONARY
+
+    def test_accounting_on(self):
+        c = self.radius("radsecret", source="127.0.0.6")
+        r = c.accounting_request([(radius.ACCT_STATUS_TYPE, struct.pack("!I", 7))])
+        self.assertEqual(r.code_name, "Accounting-Response")
+        r = c.accounting_request([(radius.USER_NAME, b"bob"), (radius.ACCT_STATUS_TYPE, struct.pack("!I", 1))])
+        self.assertEqual(r.code_name, "Accounting-Response")
+
+    def test_access_request(self):
+        c = self.radius("radsecret", source="127.0.0.6")
+        r = c.exchange(radius.Packet(radius.ACCESS_REQUEST, attributes=[(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]),
+                       message_authenticator=True)
+        self.assertEqual(r.code_name, "Access-Reject")
+        self.wait_log("filtered", "RAD ")
+
+
+@needs_loopback_net
 class RadiusLogRewriteError(DaemonTestCase):
     """A log rewrite error of a RADIUS request names the device address of the other log lines (NAS-IP-Address)."""
 

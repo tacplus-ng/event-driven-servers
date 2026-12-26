@@ -7581,6 +7581,8 @@ int tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 	session->username_orig = session->username;
     if (session->username_rewrite_error)
 	return -1;
+    if (!session->username.txt)	// no name to rewrite (RADIUS without User-Name)
+	return 0;
 
     if (!session->username_rewritten) {
 	tac_rewrite_expr *e = rewrite->expr;
