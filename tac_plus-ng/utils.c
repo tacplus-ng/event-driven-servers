@@ -443,6 +443,7 @@ static void log_write_common(struct logfile *lf, char *buf, size_t len)
 }
 
 #define LOG_DROP_REPORT_INTERVAL 60
+#define LOG_LINE_MAX 8000	// the size of a log line from eval_log_format() and rewrite_log()
 
 /*
  * Decide whether a record of len bytes may be queued for lf. A record
@@ -2022,10 +2023,10 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 #endif
     }
 
-    char sbuf[8000];
+    char sbuf[LOG_LINE_MAX];
     char *buf = sbuf;
     size_t buf_size = sizeof(sbuf);
-    // log output stays at 8000 bytes, a script condition gets the whole string
+    // log output stays at LOG_LINE_MAX bytes, a script condition gets the whole string
     size_t cap = (session && session->eval_log_full) ? SIZE_MAX : sizeof(sbuf);
     char *b = buf;
     size_t total_len = 0;
@@ -2182,29 +2183,27 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 }
 
 #ifdef WITH_PCRE2
-static int rewrite_log_expr(tac_rewrite_expr *e, char *in, PCRE2_UCHAR *out, PCRE2_SIZE *outlen)
-{
-    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-    int rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
-			      match_data, NULL, e->replacement, PCRE2_ZERO_TERMINATED, out, outlen);
-    pcre2_match_data_free(match_data);
-    return rc;
-}
-
-// a copy of in with each byte that is not ASCII as an octal escape
+// a copy of in with each byte that is not ASCII as an octal escape, cut to LOG_LINE_MAX bytes; a last line feed stays
 static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
 {
-    size_t n = 0;
-    for (u_char *t = (u_char *) in; *t; t++)
-	n += (*t & 0x80) ? 4 : 1;
-    char *out = mem_alloc(mem, n + 1), *o = out;
-    for (u_char *t = (u_char *) in; *t; t++)
-	if (*t & 0x80)
+    size_t in_len = strlen(in);
+    int lf = in_len && in[in_len - 1] == '\n';
+    char *out = mem_alloc(mem, LOG_LINE_MAX + 1), *o = out, *end = out + LOG_LINE_MAX - lf;
+    for (u_char *t = (u_char *) in; t < (u_char *) in + in_len - lf; t++) {
+	if (*t & 0x80) {
+	    if (o + 4 > end)
+		break;
 	    o += sprintf(o, "\\%03o", *t);
-	else
+	} else {
+	    if (o + 1 > end)
+		break;
 	    *o++ = (char) *t;
+	}
+    }
+    if (lf)
+	*o++ = '\n';
     *o = 0;
-    *len = n;
+    *len = (size_t) (o - out);
     return out;
 }
 
@@ -2218,13 +2217,12 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
     mem_t *mem = session ? session->mem : (ctx ? ctx->mem : NULL);
     int escaped = 0;
     for (tac_rewrite_expr *e = lf->rewrite->expr; e;) {
-	PCRE2_UCHAR sbuf[2048], *big = NULL;
-	PCRE2_SIZE outlen = sizeof(sbuf);
-	int rc = rewrite_log_expr(e, in, sbuf, &outlen);
-	if (rc == PCRE2_ERROR_NOMEMORY) {	// outlen is now the size that the result needs
-	    big = mem_alloc(mem, outlen * sizeof(PCRE2_UCHAR));
-	    rc = rewrite_log_expr(e, in, big, &outlen);
-	}
+	PCRE2_UCHAR outbuf[LOG_LINE_MAX];
+	PCRE2_SIZE outlen = sizeof(outbuf);
+	pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
+	int rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in,
+				  PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL, e->replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
+	pcre2_match_data_free(match_data);
 	report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, in, rc);
 	if (rc <= PCRE2_ERROR_UTF8_ERR1 && rc >= PCRE2_ERROR_UTF8_ERR21 && !escaped) {
 	    // a byte that is not UTF-8: all expressions run again on the line with escapes
@@ -2233,16 +2231,18 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	    e = lf->rewrite->expr;
 	    continue;
 	}
-	if (rc < 0) {		// never the line without the rewrite
-	    *len = sizeof(REWRITE_LOG_ERROR) - 1;
-	    return mem_strdup(mem, (char *) REWRITE_LOG_ERROR);
+	if (rc < 0) {		// never the line without the rewrite; a result larger than LOG_LINE_MAX is an error too
+	    size_t in_len = strlen(in);
+	    int nl = in_len && in[in_len - 1] == '\n';
+	    *len = sizeof(REWRITE_LOG_ERROR) - 1 + nl;
+	    return mem_strdup(mem, nl ? (char *) REWRITE_LOG_ERROR "\n" : (char *) REWRITE_LOG_ERROR);
 	}
 	if (rc > 0) {
 	    if (outlen < 1) {
 		*len = 0;
 		return NULL;
 	    }
-	    char *out = big ? (char *) big : mem_strndup(mem, sbuf, outlen);
+	    char *out = mem_strndup(mem, outbuf, outlen);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting log string to '%s'", out);
 	    *len = outlen;
 	    return out;

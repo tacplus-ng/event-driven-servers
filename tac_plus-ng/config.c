@@ -6970,7 +6970,7 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 }
 
 #ifdef WITH_PCRE2
-void tac_rewrite_user(tac_session *, tac_rewrite *);
+int tac_rewrite_user(tac_session *, tac_rewrite *);
 #endif
 
 struct rad_dict_attr;
@@ -7211,7 +7211,10 @@ enum token tac_script_eval_r(tac_session *session, struct mavis_action *m, enum 
     case S_rewrite:{
 	    str_t username = session->username;
 	    int rewritten = session->username_rewritten;
-	    tac_rewrite_user(session, (tac_rewrite *) m->b.v);
+	    if (tac_rewrite_user(session, (tac_rewrite *) m->b.v)) {
+		report(DEBACL, " line %u: [%s] failed, deny", m->line, codestring[m->code].txt);
+		return S_deny;
+	    }
 	    // a hit sets user.original again (username_orig_set), but not a new user name or the rewrite flag
 	    if (level == S_ruleset && (rewritten != session->username_rewritten || username.len != session->username.len
 				       || memcmp(username.txt, session->username.txt, username.len)))
@@ -7571,7 +7574,8 @@ static struct mavis_action *tac_script_parse_r(struct sym *sym, mem_t *mem, int 
 }
 
 #ifdef WITH_PCRE2
-void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
+// -1: a rewrite expression stopped with an error, and the request fails
+int tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 {
     if (!session->username_orig.txt)
 	session->username_orig = session->username;
@@ -7593,7 +7597,7 @@ void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 		pcre2_get_error_message(rc, buffer, sizeof(buffer));
 		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the request fails", e->name, (char *) buffer);
 		session->bad_backend_data = 1;
-		break;
+		return -1;
 	    }
 	    if (rc > 0) {
 		str_set(&session->username, mem_strndup(session->mem, outbuf, outlen), outlen);
@@ -7602,6 +7606,7 @@ void tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 	    }
 	}
     }
+    return 0;
 }
 #endif
 

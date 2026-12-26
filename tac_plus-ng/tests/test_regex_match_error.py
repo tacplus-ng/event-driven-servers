@@ -66,6 +66,14 @@ POLICY = """
 			}
 		}
 	}
+	profile posix {
+		script {
+			if (service == shell) {
+				if (cmd =~ "^write") deny
+				permit
+			}
+		}
+	}
 	profile strict {
 		script {
 			if (service == shell) {
@@ -80,8 +88,11 @@ POLICY = """
 	user bob {
 		password login = clear bobpw
 	}
+	user carol {
+		password login = clear carolpw
+	}
 	ruleset {
-		rule { script { if (user == bob) { profile = strict permit } profile = shell permit } }
+		rule { script { if (user == bob) { profile = strict permit } if (user == carol) { profile = posix permit } profile = shell permit } }
 	}
 """
 
@@ -108,7 +119,9 @@ class Command(DaemonTestCase):
         self.assertEqual(self.author("cmd=show", b"cmd-arg=\xff", user="bob"), "FAIL")
 
     def test_posix_deny_regex_and_a_byte_that_is_not_utf8(self):
-        self.assertEqual(self.author("cmd=write", b"cmd-arg=\xff"), "FAIL")
+        """A POSIX regex matches bytes: it denies, and it does not stop at the byte."""
+        self.assertEqual(self.author("cmd=write", b"cmd-arg=\xff", user="carol"), "FAIL")
+        self.assertEqual(self.author("cmd=show", b"cmd-arg=\xff", user="carol"), "PASS_ADD")
 
     def test_match_error_fails_the_request(self):
         """The deny regex cannot decide: the request fails."""
@@ -558,6 +571,7 @@ class LogRewrite(DaemonTestCase):
 	pap backend = mavis
 	rewrite sanitize {
 		rewrite /debug (a+)+$$/ x
+		rewrite /(dup .*)/ "$$1$$1$$1"
 		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
 	}
 	log masked {
@@ -587,13 +601,22 @@ class LogRewrite(DaemonTestCase):
             with self.subTest(raw=raw):
                 self.author(b"cmd-arg=" + raw, "cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2")
                 self.wait_log("masked", "\tusername %s secret 0 ***\n" % shown)
+                self.wait_log("authorization", "\tusername %s secret 0 hunter2\n" % shown)
         self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+        with open(os.path.join(self.daemon.tmp, "authorization.log"), "rb") as f:
+            self.assertNotIn(b"\xc0", f.read())
 
     def test_long_line(self):
         """The rewrite result is longer than the first buffer of rewrite_log()."""
         self.author("cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2", *["cmd-arg=" + "x" * 200] * 16)
         self.wait_log("masked", "\tusername secret 0 *** " + "x" * 200)
         self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+
+    def test_result_larger_than_a_log_line(self):
+        """A rewrite result larger than a log line (8000 bytes) writes the fixed text, with the line feed."""
+        self.author("cmd-arg=dup", *["cmd-arg=" + "z" * 200] * 16)
+        log = self.wait_log("masked", "(log rewrite error)\n")
+        self.assertNotIn("z" * 200, log)
 
     def test_match_error(self):
         """A rewrite that stops with an error writes a fixed text in place of the line."""
@@ -619,6 +642,8 @@ class RewriteUserError(DaemonTestCase):
 	user backend = mavis
 	login backend = mavis
 	pap backend = mavis
+	acl all { permit }
+	mavis user filter = all
 	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
 	device customer {
 		address = 127.0.0.62
@@ -631,16 +656,29 @@ class RewriteUserError(DaemonTestCase):
 
     def setUp(self):
         super().setUp()
-        Stub(self.daemon).set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}})
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}})
+
+    def tearDown(self):
+        self.assertEqual(self.stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+        super().tearDown()
 
     def test_login_fails(self):
         self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
         self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
-        self.wait_log("authentication", "\tbob\\377\ttty0\t127.0.0.1\tpap login failed")
+        self.wait_log("authentication", "\tbob\\377\ttty0\t127.0.0.1\tpap login denied by ACL")
 
     def test_authorization_fails(self):
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+
+    def test_backend_error_is_no_reply(self):
+        """The backend does not get the request, so its ERROR cannot become the reply."""
+        self.stub.set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}},
+                      result={"bob\udcff": "ERROR"})
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
 
