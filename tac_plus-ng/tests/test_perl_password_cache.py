@@ -213,7 +213,8 @@ class Sms(DaemonTestCase):
         for expired, status in ((False, "PASS"), (True, "FAIL")):
             # write the code each time: a script that removes a used code has no file after the first login
             with open(otp, "w") as f:
-                f.write(f"serial=1\nhash={md5('123456')}\nexpires={int(time.time()) + (-1 if expired else 120)}\n")
+                # 60 s: time(NULL) of glibc in Perl can lag some milliseconds behind time.time()
+                f.write(f"serial=1\nhash={md5('123456')}\nexpires={int(time.time()) + (-60 if expired else 120)}\n")
             with self.subTest(expired=expired), d.connect() as c:
                 self.assertEqual(c.pap(user, "123456pin").status_name, status)
 
