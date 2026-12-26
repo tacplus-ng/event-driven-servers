@@ -7579,6 +7579,8 @@ int tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 {
     if (!session->username_orig.txt)
 	session->username_orig = session->username;
+    if (session->username_rewrite_error)
+	return -1;
 
     if (!session->username_rewritten) {
 	tac_rewrite_expr *e = rewrite->expr;
@@ -7587,15 +7589,12 @@ int tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 	    PCRE2_SPTR replacement = e->replacement;
 	    PCRE2_UCHAR outbuf[1024];
 	    PCRE2_SIZE outlen = sizeof(outbuf);
-	    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-	    rc = pcre2_substitute(e->code, (PCRE2_SPTR8) session->username.txt,
-				  PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL, replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
-	    pcre2_match_data_free(match_data);
+	    rc = mypcre2_substitute(e->code, (PCRE2_SPTR) session->username.txt, session->username.len, PCRE2_SUBSTITUTE_EXTENDED, replacement, outbuf, &outlen);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, session->username.txt, rc);
-	    if (rc < 0) {	// the profile cannot map the name: the request fails, as after a match error
+	    if (rc < 0) {	// the profile cannot map the name: no backend request and no permit for the session
 		PCRE2_UCHAR buffer[256];
 		pcre2_get_error_message(rc, buffer, sizeof(buffer));
-		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the request fails", e->name, (char *) buffer);
+		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the user name is not rewritten", e->name, (char *) buffer);
 		session->bad_backend_data = 1;
 		session->username_rewrite_error = 1;
 		return -1;

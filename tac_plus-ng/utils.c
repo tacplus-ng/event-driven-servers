@@ -39,6 +39,9 @@
 
 #include "headers.h"
 #include "misc/buffer.h"
+#ifdef WITH_PCRE2
+#include "misc/mypcre2.h"
+#endif
 
 static const char rcsid[] __attribute__((used)) = "$Id$";
 
@@ -2183,21 +2186,6 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 }
 
 #ifdef WITH_PCRE2
-// a copy of in with each byte that is not ASCII as an octal escape
-static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
-{
-    char *out = mem_alloc(mem, 4 * strlen(in) + 1), *o = out;
-    for (u_char *t = (u_char *) in; *t; t++) {
-	if (*t & 0x80)
-	    o += sprintf(o, "\\%03o", *t);
-	else
-	    *o++ = (char) *t;
-    }
-    *o = 0;
-    *len = (size_t) (o - out);
-    return out;
-}
-
 #define REWRITE_LOG_RESULT_MAX (64 * LOG_LINE_MAX)	// a larger rewrite result is an error
 
 // a copy of s cut to LOG_LINE_MAX bytes before a UTF-8 character; the line feed at the end of s stays
@@ -2215,16 +2203,8 @@ static char *cut_log_line(mem_t *mem, char *s, size_t s_len, size_t *len)
     return mem_strndup(mem, (u_char *) s, s_len);
 }
 
-static int rewrite_log_expr(tac_rewrite_expr *e, char *in, PCRE2_UCHAR *out, PCRE2_SIZE *outlen)
-{
-    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-    int rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
-			      match_data, NULL, e->replacement, PCRE2_ZERO_TERMINATED, out, outlen);
-    pcre2_match_data_free(match_data);
-    return rc;
-}
-
-static char *rewrite_log(tac_session *session, struct context *ctx, struct logfile *lf, char *in, size_t *len)
+// the line to write for lf: never the line without the rewrite after an error; NULL drops the record
+static char *rewrite_log(tac_session *session, struct context *ctx, struct logfile *lf, char *in, size_t *len, int need_lf)
 {
     if (!lf->rewrite)
 	return in;
@@ -2232,30 +2212,37 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
     mem_t *mem = session ? session->mem : (ctx ? ctx->mem : NULL);
     int escaped = 0;
     for (tac_rewrite_expr *e = lf->rewrite->expr; e;) {
+	uint32_t options = PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
 	PCRE2_UCHAR sbuf[LOG_LINE_MAX], *outbuf = sbuf;
 	PCRE2_SIZE outlen = sizeof(sbuf);
-	int rc = rewrite_log_expr(e, in, outbuf, &outlen);
+	int rc = mypcre2_substitute(e->code, (PCRE2_SPTR) in, *len, options, e->replacement, outbuf, &outlen);
 	if (rc == PCRE2_ERROR_NOMEMORY && outlen <= REWRITE_LOG_RESULT_MAX) {	// outlen is the size that the result needs
 	    outbuf = malloc(outlen);
-	    rc = outbuf ? rewrite_log_expr(e, in, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
+	    rc = outbuf ? mypcre2_substitute(e->code, (PCRE2_SPTR) in, *len, options, e->replacement, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
 	}
 	report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, in, rc);
 	if (rc <= PCRE2_ERROR_UTF8_ERR1 && rc >= PCRE2_ERROR_UTF8_ERR21 && !escaped) {
-	    // a byte that is not UTF-8: all expressions run again on the line with escapes
-	    in = escape_non_ascii(mem, in, len);
+	    // a byte that is not UTF-8: the same expression runs again on the line with that byte as an octal escape
+	    if (outbuf != sbuf)
+		free(outbuf);
+	    char *t = mem_alloc(mem, 4 * *len + 1);
+	    *len = escape_invalid_utf8(t, in, *len);
+	    in = t;
 	    escaped = 1;
-	    e = lf->rewrite->expr;
 	    continue;
 	}
-	size_t in_len = strlen(in);
-	int nl = in_len && in[in_len - 1] == '\n';
 	char *out = NULL;
 	if (rc < 0) {
-	    // never the line without the rewrite; the user name stays out, a rewrite can be there to hide it
-	    char buf[200];
+	    // the fixed text: no value of the line, a rewrite can be there to hide any of them
+	    PCRE2_UCHAR msg[256];
+	    pcre2_get_error_message(rc, msg, sizeof(msg));
+	    char buf[200], sid[9] = "-";
 	    str_t *device = eval_log_format_nas(session, ctx, lf);	// the device address of the other log lines
-	    *len = (size_t) snprintf(buf, sizeof(buf), "(log rewrite error: device %s session %.8x)%s",
-				     device && device->txt ? device->txt : "-", session ? ntohl(session->session_id) : 0, nl ? "\n" : "");
+	    char *dev = device && device->txt ? device->txt : "-";
+	    if (session)
+		snprintf(sid, sizeof(sid), "%.8x", ntohl(session->session_id));
+	    report(session, LOG_ERR, ~0, "log %s: rewrite '%s': %s, device %s session %s: the line is not written", lf->name.txt, e->name, (char *) msg, dev, sid);
+	    *len = (size_t) snprintf(buf, sizeof(buf), "(log rewrite error: device %s session %s)%s", dev, sid, need_lf ? "\n" : "");
 	    out = mem_strndup(mem, (u_char *) buf, *len);
 	} else if (rc > 0) {
 	    if (outlen < 1)
@@ -2272,7 +2259,7 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	e = e->next;
     }
     if (escaped)		// no expression matched the line with escapes
-	return cut_log_line(mem, in, strlen(in), len);
+	return cut_log_line(mem, in, *len, len);
     return in;
 }
 #endif
@@ -2283,8 +2270,12 @@ static int log_filter_drops(tac_session *session, struct mavis_action *filter)
     if (!session)
 	return 0;
     int bad_backend_data = session->bad_backend_data, username_rewrite_error = session->username_rewrite_error;
+    str_t username_orig = session->username_orig;
     session->bad_backend_data = 0;
+    session->username_rewrite_error = 0;
     int drop = tac_script_eval_r(session, filter, S_realm) == S_deny && !session->bad_backend_data;
+    if (session->username_rewrite_error)	// a failed rewrite in the filter leaves user.original as it was
+	session->username_orig = username_orig;
     session->bad_backend_data = bad_backend_data;
     session->username_rewrite_error = username_rewrite_error;
     return drop;
@@ -2369,7 +2360,7 @@ void log_exec(tac_session *session, struct context *ctx, enum token token, time_
 
 		char *s = eval_log_format(session, ctx, lf, li, sec, &len);
 #ifdef WITH_PCRE2
-		s = rewrite_log(session, ctx, lf, s, &len);
+		s = rewrite_log(session, ctx, lf, s, &len, !lf->flag_syslog && !(post && *post));
 		if (!s)
 		    continue;
 #endif

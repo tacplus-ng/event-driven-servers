@@ -1202,6 +1202,12 @@ void mavis_dacl_lookup(tac_session *session, void (*f)(tac_session *), const cha
 	return;
     }
 
+    if (session->username_rewrite_error) {
+	report(session, LOG_ERR, ~0, "username '%s' not rewritten, no MAVIS request", session->username.txt);
+	f(session);
+	return;
+    }
+
     report(session, LOG_INFO_MAVIS, ~0, "looking for dacl %s in MAVIS backend", session->username.txt);
 
     if (!session->mavis_data) {

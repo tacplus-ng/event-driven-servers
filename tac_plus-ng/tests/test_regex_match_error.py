@@ -609,6 +609,8 @@ class LogRewrite(DaemonTestCase):
     """A log rewrite applies also to a value with bytes that are not UTF-8, and never writes the line without it."""
 
     CONFIG = Stub.module(childs=(1, 1)) + """
+	debug redirect = "$tmp/report.log"
+	debug = 1
 	regex-match-case = no
 	user backend = mavis
 	login backend = mavis
@@ -619,7 +621,10 @@ class LogRewrite(DaemonTestCase):
 		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
 		rewrite /token=\\S+ (.* end)/ "token=*** $$1"
 	}
-	rewrite eol { rewrite /(dup .*) (secret) (\\w+)$$/ "$$1$$1$$1 $$2 ***\\n" }
+	rewrite eol {
+		rewrite /debug (a+)+$$/ x
+		rewrite /(dup .*) (secret) (\\w+)$$/ "$$1$$1$$1 $$2 ***\\n"
+	}
 	log masked {
 		destination = "$tmp/masked.log"
 		rewrite = sanitize
@@ -669,6 +674,12 @@ class LogRewrite(DaemonTestCase):
         with open(os.path.join(self.daemon.tmp, "authorization.log"), "rb") as f:
             self.assertNotIn(b"\xc0", f.read())
 
+    def test_valid_character_next_to_a_byte_that_is_not_utf8(self):
+        """Only the bytes that are not UTF-8 are escaped: a valid character next to them stays."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="secret 2 hunter2 \u20ac\udcff")
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        self.line("masked", "AUTH alice [secret 2 *** \u20ac\\377")
+
     def test_long_line(self):
         """The rewrite result is longer than the first buffer of rewrite_log()."""
         self.author("cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2", *["cmd-arg=" + "x" * 200] * 16)
@@ -709,6 +720,17 @@ class LogRewrite(DaemonTestCase):
         self.assertEqual(s.author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK]).status_name, "PASS_ADD")
         self.wait_log("masked", "(log rewrite error: device 127.0.0.1 session %.8x)\n" % s.session_id)
         self.assertNotIn(BACKTRACK, self.daemon.read_log("masked"))
+        # the error report has the device and the session of the fixed text
+        self.wait_log("report", "device 127.0.0.1 session %.8x: the line is not written" % s.session_id)
+
+    def test_match_error_without_postfix(self):
+        """Without a postfix and without a line feed in the format, the fixed text ends with a line feed."""
+        s = self.connect().session()
+        self.assertEqual(s.author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK]).status_name, "PASS_ADD")
+        self.wait_log("masked_eol", "(log rewrite error: device 127.0.0.1 session %.8x)\n" % s.session_id)
+        self.author("cmd-arg=after")
+        self.line("masked_eol", "alice username after")
+        self.assertRegex(self.daemon.read_log("masked_eol"), r"session %.8x\)\n\S+ \S+ \S+ alice username after" % s.session_id)
 
     def test_user_response_with_bytes_that_are_not_utf8(self):
         """The line has the raw backend message: the rewrite runs on the line with escapes."""
@@ -846,6 +868,51 @@ class RewriteUserInLogFilter(DaemonTestCase):
         self.assertEqual(s.start(user=b"bob\xff").status_name, "GETPASS")
         self.assertEqual(s.cont("wrong").status_name, "GETPASS")
         self.assertEqual(s.cont("pw").status_name, "PASS")
+
+
+class RewriteUserInLogFilterKeepsOriginal(DaemonTestCase):
+    """A user rewrite in a log filter that stops with an error does not set user.original for the next attempt."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	user backend = mavis
+	login backend = mavis
+	password max-attempts = 2
+	acl first { if (user.original == "%s") deny permit }
+	mavis user filter = first
+	rewrite backtrack { rewrite /(a+)+$$/ x }
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { rewrite user = backtrack permit }
+	}
+	authentication log = filtered
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+""" % BACKTRACK
+
+    def test_second_attempt(self):
+        Stub(self.daemon).set(users={BACKTRACK: {"password": "pw"}})
+        s = self.connect().session()
+        self.assertEqual(s.start(user=BACKTRACK).status_name, "GETPASS")
+        self.assertEqual(s.cont("wrong").status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "PASS")
+
+
+class RewriteUserErrorIsNoError(DaemonTestCase):
+    """After a user rewrite error, an ERROR reply becomes FAIL: the request cannot go to another server or fallback."""
+
+    CONFIG = """
+	rewrite backtrack { rewrite /(a+)+$$/ x }
+	acl mfa { rewrite user = backtrack deny }
+	mavis mfa acl = mfa
+	user refused { password login = error password pap = login }
+	user "%s" { password login = error password pap = login }
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+""" % BACKTRACK
+
+    def test_login(self):
+        self.assertEqual(self.connect().pap("refused", "pw").status_name, "ERROR")
+        self.assertEqual(self.connect().pap(BACKTRACK, "pw").status_name, "FAIL")
 
 
 class MfaUserFilter(DaemonTestCase):

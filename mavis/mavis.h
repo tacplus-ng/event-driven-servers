@@ -523,6 +523,8 @@ rb_tree_t *init_timespec(void);
 
 char *escape_string(char *, size_t, char *, size_t *);
 size_t ememcpy(char *, char *, size_t, size_t);
+// copies n bytes; each byte that starts no valid UTF-8 character becomes \ooo; dest has room for 4 * n + 1 bytes
+size_t escape_invalid_utf8(char *dest, char *src, size_t n);
 
 int sym_normalize_cond_start(struct sym *, struct sym **);
 void sym_child_free(struct sym *);

@@ -865,26 +865,23 @@ void mavis_detach(void)
     fcntl(1, F_SETFD, fcntl(1, F_GETFD, 0) | FD_CLOEXEC);
 }
 
-// TRUE for a printable ASCII character and a valid UTF-8 character (RFC 3629: no overlong form, no surrogate, not above U+10FFFF)
-static int is_print(char *text, size_t len, size_t *wlen)
+// the length of the valid UTF-8 character at text (RFC 3629: no overlong form, no surrogate, not above U+10FFFF), 0 for none
+static size_t utf8_char_len(u_char *t, size_t len)
 {
-    u_char *t = (u_char *) text;
     u_char lo = 0x80, hi = 0xBF;	// the range of the second byte
-    *wlen = 0;
-    if (len > 0 && t[0] < 0x80) {
-	*wlen = 1;
-	return isprint(t[0]);
-    }
+    size_t wlen;
+    if (len > 0 && t[0] < 0x80)
+	return 1;
     if (len > 1 && t[0] >= 0xC2 && t[0] <= 0xDF)
-	*wlen = 2;
+	wlen = 2;
     else if (len > 2 && t[0] >= 0xE0 && t[0] <= 0xEF) {
-	*wlen = 3;
+	wlen = 3;
 	if (t[0] == 0xE0)
 	    lo = 0xA0;
 	else if (t[0] == 0xED)
 	    hi = 0x9F;
     } else if (len > 3 && t[0] >= 0xF0 && t[0] <= 0xF4) {
-	*wlen = 4;
+	wlen = 4;
 	if (t[0] == 0xF0)
 	    lo = 0x90;
 	else if (t[0] == 0xF4)
@@ -894,10 +891,36 @@ static int is_print(char *text, size_t len, size_t *wlen)
 
     if (t[1] < lo || t[1] > hi)
 	return 0;
-    for (size_t i = 2; i < *wlen; i++)
+    for (size_t i = 2; i < wlen; i++)
 	if ((t[i] & 0xC0) != 0x80)
 	    return 0;
-    return -1;
+    return wlen;
+}
+
+// TRUE for a printable ASCII character and a valid UTF-8 character
+static int is_print(char *text, size_t len, size_t *wlen)
+{
+    *wlen = utf8_char_len((u_char *) text, len);
+    if (*wlen == 1)
+	return isprint((u_char) * text);
+    return *wlen ? -1 : 0;
+}
+
+size_t escape_invalid_utf8(char *dest, char *src, size_t n)
+{
+    char *d = dest;
+    while (n) {
+	size_t wlen = utf8_char_len((u_char *) src, n);
+	if (wlen) {
+	    memcpy(d, src, wlen);
+	    d += wlen, src += wlen, n -= wlen;
+	} else {
+	    d += sprintf(d, "\\%03o", (u_char) * src);
+	    src++, n--;
+	}
+    }
+    *d = 0;
+    return (size_t) (d - dest);
 }
 
 size_t ememcpy(char *dest, char *src, size_t n, size_t remaining)

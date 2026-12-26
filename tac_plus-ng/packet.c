@@ -238,6 +238,11 @@ void send_author_reply_final(tac_session *session, u_char status, char *msg, cha
 	}
 	arg_cnt = 0;
     }
+    if (session->username_rewrite_error && status == TAC_PLUS_AUTHOR_STATUS_ERROR) {
+	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authorization fails", session->username.txt);
+	status = TAC_PLUS_AUTHOR_STATUS_FAIL;
+	msg = NULL, data = NULL;
+    }
     if (!author_args_fit(session, arg_cnt, args)) {
 	if (status == TAC_PLUS_AUTHOR_STATUS_PASS_ADD || status == TAC_PLUS_AUTHOR_STATUS_PASS_REPL)
 	    status = TAC_PLUS_AUTHOR_STATUS_FAIL;
@@ -398,6 +403,11 @@ void send_authen_reply(tac_session *session, int status, char *msg, int msg_len,
     if (session->bad_backend_data && status == TAC_PLUS_AUTHEN_STATUS_PASS) {
 	report(session, LOG_ERR, ~0, "user %s: malformed backend data or a regex match error, authentication fails", session->username.txt);
 	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
+    }
+    if (session->username_rewrite_error && (status == TAC_PLUS_AUTHEN_STATUS_ERROR || status == TAC_PLUS_AUTHEN_STATUS_FOLLOW)) {
+	report(session, LOG_ERR, ~0, "user %s: user name rewrite error, authentication fails", session->username.txt);
+	status = TAC_PLUS_AUTHEN_STATUS_FAIL;
+	msg = NULL, msg_len = 0, data = NULL, data_len = 0;
     }
     if (data && !data_len)
 	data_len = (int) strlen((char *) data);
