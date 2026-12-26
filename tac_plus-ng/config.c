@@ -7597,6 +7597,7 @@ int tac_rewrite_user(tac_session *session, tac_rewrite *rewrite)
 		pcre2_get_error_message(rc, buffer, sizeof(buffer));
 		report(session, LOG_ERR, ~0, "rewrite '%s': %s, the request fails", e->name, (char *) buffer);
 		session->bad_backend_data = 1;
+		session->username_rewrite_error = 1;
 		return -1;
 	    }
 	    if (rc > 0) {

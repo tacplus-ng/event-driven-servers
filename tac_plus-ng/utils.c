@@ -2252,8 +2252,9 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	if (rc < 0) {
 	    // never the line without the rewrite; the user name stays out, a rewrite can be there to hide it
 	    char buf[200];
+	    str_t *device = eval_log_format_nas(session, ctx, lf);	// the device address of the other log lines
 	    *len = (size_t) snprintf(buf, sizeof(buf), "(log rewrite error: device %s session %.8x)%s",
-				     ctx ? ctx->device_addr_ascii.txt : "-", session ? ntohl(session->session_id) : 0, nl ? "\n" : "");
+				     device && device->txt ? device->txt : "-", session ? ntohl(session->session_id) : 0, nl ? "\n" : "");
 	    out = mem_strndup(mem, (u_char *) buf, *len);
 	} else if (rc > 0) {
 	    if (outlen < 1)

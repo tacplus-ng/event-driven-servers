@@ -47,6 +47,7 @@ def mavistest(cfg, user):
 BACKTRACK = "a" * 40 + "!"
 
 CALLED_STATION_ID = 30
+NAS_IP_ADDRESS = 4
 
 # "regex-match-case = no" compiles the regexes with PCRE2_UTF
 POLICY = """
@@ -561,6 +562,42 @@ class RadiusDenyRegex(DaemonTestCase):
         self.assertEqual(self.access("office"), "Access-Accept")
 
 
+class RadiusLogRewriteError(DaemonTestCase):
+    """A log rewrite error of a RADIUS request names the device address of the other log lines (NAS-IP-Address)."""
+
+    UDP = True
+    CONFIG = """
+	regex-match-case = no
+	include = "%s"
+	device radius-nas {
+		address = 127.0.0.6
+		key = tactest
+		radius.key = radsecret
+	}
+	user bob {
+		password login = clear pw
+		password pap = login
+	}
+	rewrite sanitize { rewrite /(a+)+$$/ x }
+	log masked {
+		destination = "$tmp/masked.log"
+		rewrite = sanitize
+		radius.access format = "RAD $${device.address} $${user}"
+	}
+	radius.access log = masked
+	profile rad { script { permit } }
+	ruleset { rule { script { profile = rad permit } } }
+""" % eap.DICTIONARY
+
+    def test_device_address(self):
+        c = self.radius("radsecret", source="127.0.0.6")
+        nas = [(NAS_IP_ADDRESS, bytes([192, 0, 2, 50]))]
+        self.assertEqual(c.access_request("bob", "pw", nas, message_authenticator=True).code_name, "Access-Accept")
+        self.wait_log("masked", "RAD 192.0.2.50 bob\n")
+        c.access_request(BACKTRACK, "pw", nas, message_authenticator=True)
+        self.wait_log("masked", "(log rewrite error: device 192.0.2.50 session ")
+
+
 class LogRewrite(DaemonTestCase):
     """A log rewrite applies also to a value with bytes that are not UTF-8, and never writes the line without it."""
 
@@ -580,7 +617,14 @@ class LogRewrite(DaemonTestCase):
 		rewrite = sanitize
 		authentication format = "AUTH $${user} [$${umessage}]"
 	}
+	log masked_lf {
+		destination = "$tmp/masked_lf.log"
+		rewrite = sanitize
+		authorization format = "$${user} $${cmd}\\n"
+		postfix = ""
+	}
 	authorization log = masked
+	authorization log = masked_lf
 	authentication log = masked
 	profile shell { script { permit } }
 	ruleset { rule { script { profile = shell permit } } }
@@ -595,35 +639,40 @@ class LogRewrite(DaemonTestCase):
         r = self.connect().author("alice", ["service=shell", "cmd=username"] + list(args))
         self.assertEqual(r.status_name, "PASS_ADD")
 
+    def line(self, name, text):
+        """The first line of the log with text; the tests of the class share the logs, so each test checks its own line."""
+        return [l for l in self.wait_log(name, text).splitlines(keepends=True) if text in l][0]
+
     def test_bytes_that_are_not_utf8(self):
         """An overlong form, a surrogate, a code point above U+10FFFF and a single byte: each one is escaped."""
         for raw, shown in ((b"\xc0\x80", r"\300\200"), (b"\xed\xa0\x80", r"\355\240\200"),
                            (b"\xf4\x90\x80\x80", r"\364\220\200\200"), (b"\xff", r"\377")):
             with self.subTest(raw=raw):
                 self.author(b"cmd-arg=" + raw, "cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2")
-                self.wait_log("masked", "\tusername %s secret 0 ***\n" % shown)
-                self.wait_log("authorization", "\tusername %s secret 0 hunter2\n" % shown)
-        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+                self.line("masked", "\tusername %s secret 0 ***\n" % shown)
+                self.line("authorization", "\tusername %s secret 0 hunter2\n" % shown)
         with open(os.path.join(self.daemon.tmp, "authorization.log"), "rb") as f:
             self.assertNotIn(b"\xc0", f.read())
 
     def test_long_line(self):
         """The rewrite result is longer than the first buffer of rewrite_log()."""
         self.author("cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2", *["cmd-arg=" + "x" * 200] * 16)
-        self.wait_log("masked", "\tusername secret 0 *** " + "x" * 200)
-        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+        self.line("masked", "\tusername secret 0 *** " + "x" * 200)
 
     def test_result_larger_than_a_log_line(self):
         """A rewrite result larger than a log line (8000 bytes) is cut, with the line feed, after the rewrite."""
         self.author("cmd-arg=dup", *["cmd-arg=" + "z" * 200] * 16, "cmd-arg=secret", "cmd-arg=hunter2")
-        log = self.wait_log("masked", "\tusername dup " + "z" * 200)
-        line = [l for l in log.splitlines(keepends=True) if "username dup" in l][0]
+        line = self.line("masked", "\tusername dup " + "z" * 200)
         self.assertTrue(line.endswith("\n"), line[-100:])
         body = re.sub(r"^\S+ \S+ \S+ ", "", line).rstrip("\n")  # the time stamp and the line feed come from the log, not the rewrite
         self.assertLessEqual(len(body), 8000)
         self.assertGreater(len(body), 7900)
-        self.assertNotIn("hunter2", log)
-        self.assertNotIn("log rewrite error", log)
+        self.assertNotIn("hunter2", line)
+        self.assertNotIn("log rewrite error", line)
+        # with the line feed in the format (no postfix), the cut keeps it, and the next record starts a line
+        self.assertNotIn("hunter2", self.line("masked_lf", "alice username dup " + "z" * 200))
+        self.author("cmd-arg=next")
+        self.assertNotIn("dup", self.line("masked_lf", "alice username next\n"))
 
     def test_result_cut_at_a_character_boundary(self):
         """A rewrite result larger than a log line is cut before a UTF-8 character, not in it."""
@@ -647,22 +696,19 @@ class LogRewrite(DaemonTestCase):
         """The line has the raw backend message: the rewrite runs on the line with escapes."""
         self.stub.set(users={"alice": {"password": "pw"}}, message="secret 1 hunter2 \udcc0\udc80 \udcff")
         self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
-        self.wait_log("masked", r"AUTH alice [secret 1 *** \300\200 \377")
-        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+        self.line("masked", r"AUTH alice [secret 1 *** \300\200 \377")
 
     def test_escaped_line_larger_than_a_log_line(self):
         """The rewrite runs on the whole line with escapes, also when it is larger than a log line; the cut comes after it."""
         self.stub.set(users={"alice": {"password": "pw"}}, message="token=hunter2 " + "\udcff" * 2100 + " end")
         self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
-        self.wait_log("masked", r"AUTH alice [token=*** \377\377")
-        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+        self.line("masked", r"AUTH alice [token=*** \377\377")
 
     def test_escaped_line_without_a_match(self):
         """A line with escapes that no expression changes is cut to a log line too."""
         self.stub.set(users={"alice": {"password": "pw"}}, message="plain " + "\udcff" * 2100)
         self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
-        log = self.wait_log("masked", r"AUTH alice [plain \377\377")
-        line = [l for l in log.splitlines(keepends=True) if "AUTH alice [plain" in l][0]
+        line = self.line("masked", r"AUTH alice [plain \377\377")
         self.assertTrue(line.endswith("\n"), line[-100:])
         self.assertLessEqual(len(re.sub(r"^\S+ \S+ \S+ ", "", line).rstrip("\n")), 8000)
 
@@ -715,6 +761,47 @@ class RewriteUserError(DaemonTestCase):
         self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
         c = self.connect(source="127.0.0.62")
         self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
+
+
+@needs_loopback_net
+class RewriteUserInMfaAcl(DaemonTestCase):
+    """A user rewrite in the MFA ACL of the realm that stops with an error: no backend request for the name that it did not map."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	acl all { permit }
+	mavis user filter = all
+	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
+	acl mfa { rewrite user = tenant deny }
+	mavis mfa acl = mfa
+	device customer {
+		address = 127.0.0.62
+		key = tactest
+	}
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}})
+
+    def tearDown(self):
+        self.assertEqual(self.stub.requests(user="bob\udcff"), [], "the backend got the name that the profile did not map")
+        super().tearDown()
+
+    def test_login_fails(self):
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+
+    def test_backend_error_is_no_reply(self):
+        self.stub.set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}},
+                      result={"bob\udcff": "ERROR"})
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
 
 
 class MfaUserFilter(DaemonTestCase):

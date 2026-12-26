@@ -739,6 +739,7 @@ struct tac_session {
 	BISTATE(user_is_session_specific);
 	BISTATE(bad_backend_data);	/* a malformed list or profile from MAVIS, or a regex match error: no script, reply or MFA decision permits */
 	BISTATE(username_rewritten);
+	BISTATE(username_rewrite_error);	/* a user rewrite stopped with an error: no MAVIS request for the name */
 	BISTATE(rewritten_before_lookup);
 	BISTATE(chpass);
 	BISTATE(authorized);
