@@ -823,6 +823,7 @@ device router.example.com {
   authentication log = mylog
   accounting log = mylog
   authorization log = mylog</screen>
+      <para>A log line shows a byte that is not part of a printable UTF-8 character as an octal escape, for example <literal>\377</literal>. If the line has such a byte from a value that the log writes as it is (for example a message from the backend), and a <literal>rewrite</literal> expression stops at the byte with an error, the expressions of the rewrite run again on the line with each byte that is not ASCII as an octal escape. If a <literal>rewrite</literal> expression stops with another error (for example at the match limit of PCRE2), the log writes <literal>(log rewrite error)</literal> in place of the line.</para>
       <note>
         <title>Syslog</title>
         <para>Logging non-session related output to
@@ -4262,7 +4263,7 @@ device ... {
     script { rewrite user = rewriteRule }
     ...
 }</screen>
-      <para>With <literal>regex-match-case = no</literal>, the match of a rewrite expression stops with an error at a user name with a byte that is not part of a UTF-8 character. Then the expression does not change the user name.</para>
+      <para>If a rewrite expression stops with an error, the profile cannot rewrite the user name, and the request fails. For example, with <literal>regex-match-case = no</literal>, the match stops with an error at a user name with a byte that is not part of a UTF-8 character. tac_plus-ng logs the error.</para>
       <para>You can limit the usage of a rewritten-to user with the <literal>rewritten-only</literal> directive, e.g.:</para>
       <screen xml:space="preserve">
     rewrite rewriteRule {

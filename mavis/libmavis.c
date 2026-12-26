@@ -865,31 +865,38 @@ void mavis_detach(void)
     fcntl(1, F_SETFD, fcntl(1, F_GETFD, 0) | FD_CLOEXEC);
 }
 
+// TRUE for a printable ASCII character and a valid UTF-8 character (RFC 3629: no overlong form, no surrogate, not above U+10FFFF)
 static int is_print(char *text, size_t len, size_t *wlen)
 {
-    /* Returns TRUE for printable one-byte characters and valid
-     * UTF-8 multi-byte characters. An alternative would be to
-     * use iswprint(3), but I didn't get that to work correctly.
-     */
+    u_char *t = (u_char *) text;
+    u_char lo = 0x80, hi = 0xBF;	// the range of the second byte
     *wlen = 0;
-    if (len > 0 && ((*text & 0x80) == 0x00)) {
+    if (len > 0 && t[0] < 0x80) {
 	*wlen = 1;
-	return isprint(*text);
+	return isprint(t[0]);
     }
-    if (len > 1 && (*text & 0xE0) == 0xC0)
+    if (len > 1 && t[0] >= 0xC2 && t[0] <= 0xDF)
 	*wlen = 2;
-    else if (len > 2 && (*text & 0xF0) == 0xE0)
+    else if (len > 2 && t[0] >= 0xE0 && t[0] <= 0xEF) {
 	*wlen = 3;
-    else if (len > 3 && (*text & 0xF8) == 0xF0)
+	if (t[0] == 0xE0)
+	    lo = 0xA0;
+	else if (t[0] == 0xED)
+	    hi = 0x9F;
+    } else if (len > 3 && t[0] >= 0xF0 && t[0] <= 0xF4) {
 	*wlen = 4;
-    else
+	if (t[0] == 0xF0)
+	    lo = 0x90;
+	else if (t[0] == 0xF4)
+	    hi = 0x8F;
+    } else
 	return 0;
 
-    for (size_t i = 1; i < *wlen; i++) {
-	text++;
-	if ((*text & 0xC0) != 0x80)
+    if (t[1] < lo || t[1] > hi)
+	return 0;
+    for (size_t i = 2; i < *wlen; i++)
+	if ((t[i] & 0xC0) != 0x80)
 	    return 0;
-    }
     return -1;
 }
 

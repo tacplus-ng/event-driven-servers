@@ -2182,32 +2182,72 @@ char *eval_log_format(tac_session *session, struct context *ctx, struct logfile 
 }
 
 #ifdef WITH_PCRE2
+static int rewrite_log_expr(tac_rewrite_expr *e, char *in, PCRE2_UCHAR *out, PCRE2_SIZE *outlen)
+{
+    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
+    int rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
+			      match_data, NULL, e->replacement, PCRE2_ZERO_TERMINATED, out, outlen);
+    pcre2_match_data_free(match_data);
+    return rc;
+}
+
+// a copy of in with each byte that is not ASCII as an octal escape
+static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
+{
+    size_t n = 0;
+    for (u_char *t = (u_char *) in; *t; t++)
+	n += (*t & 0x80) ? 4 : 1;
+    char *out = mem_alloc(mem, n + 1), *o = out;
+    for (u_char *t = (u_char *) in; *t; t++)
+	if (*t & 0x80)
+	    o += sprintf(o, "\\%03o", *t);
+	else
+	    *o++ = (char) *t;
+    *o = 0;
+    *len = n;
+    return out;
+}
+
+#define REWRITE_LOG_ERROR "(log rewrite error)"
+
 static char *rewrite_log(tac_session *session, struct context *ctx, struct logfile *lf, char *in, size_t *len)
 {
     if (!lf->rewrite)
 	return in;
 
-    tac_rewrite_expr *e = lf->rewrite->expr;
-
-    for (int rc = -1; e && rc < 1; e = e->next) {
-	PCRE2_SPTR replacement = e->replacement;
-	PCRE2_UCHAR outbuf[2048];
-	PCRE2_SIZE outlen = sizeof(outbuf);
-	pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-	rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in,
-			      PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL, replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
-	pcre2_match_data_free(match_data);
+    mem_t *mem = session ? session->mem : (ctx ? ctx->mem : NULL);
+    int escaped = 0;
+    for (tac_rewrite_expr *e = lf->rewrite->expr; e;) {
+	PCRE2_UCHAR sbuf[2048], *big = NULL;
+	PCRE2_SIZE outlen = sizeof(sbuf);
+	int rc = rewrite_log_expr(e, in, sbuf, &outlen);
+	if (rc == PCRE2_ERROR_NOMEMORY) {	// outlen is now the size that the result needs
+	    big = mem_alloc(mem, outlen * sizeof(PCRE2_UCHAR));
+	    rc = rewrite_log_expr(e, in, big, &outlen);
+	}
 	report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, in, rc);
+	if (rc <= PCRE2_ERROR_UTF8_ERR1 && rc >= PCRE2_ERROR_UTF8_ERR21 && !escaped) {
+	    // a byte that is not UTF-8: all expressions run again on the line with escapes
+	    in = escape_non_ascii(mem, in, len);
+	    escaped = 1;
+	    e = lf->rewrite->expr;
+	    continue;
+	}
+	if (rc < 0) {		// never the line without the rewrite
+	    *len = sizeof(REWRITE_LOG_ERROR) - 1;
+	    return mem_strdup(mem, (char *) REWRITE_LOG_ERROR);
+	}
 	if (rc > 0) {
 	    if (outlen < 1) {
 		*len = 0;
 		return NULL;
 	    }
-	    char *out = mem_strndup(session ? session->mem : (ctx ? ctx->mem : NULL), outbuf, outlen);
+	    char *out = big ? (char *) big : mem_strndup(mem, sbuf, outlen);
 	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting log string to '%s'", out);
 	    *len = outlen;
 	    return out;
 	}
+	e = e->next;
     }
     return in;
 }

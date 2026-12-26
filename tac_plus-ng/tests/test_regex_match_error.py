@@ -548,46 +548,101 @@ class RadiusDenyRegex(DaemonTestCase):
         self.assertEqual(self.access("office"), "Access-Accept")
 
 
-@needs_loopback_net
-class RewriteUser(DaemonTestCase):
-    """A rewrite profile cannot match a user name with a byte that is not UTF-8: the name stays as it is."""
-
-    CONFIG = """
-	regex-match-case = no
-	rewrite corp { rewrite /^([a-z]+)@corp$$/ $$1 }
-	device rewriting {
-		address = 127.0.0.62
-		key = tactest
-		script { rewrite user = corp }
-	}
-	user alice { password login = clear pw password pap = login }
-	ruleset { rule { script { permit } } }
-"""
-
-    def test_login(self):
-        self.assertEqual(self.connect(source="127.0.0.62").pap("alice@corp", "pw").status_name, "PASS")
-        self.assertEqual(self.connect(source="127.0.0.62").pap(b"alice@corp\xff", "pw").status_name, "FAIL")
-        self.assertEqual(self.connect(source="127.0.0.62").pap(b"alice\xff", "pw").status_name, "FAIL")
-
-
 class LogRewrite(DaemonTestCase):
-    """The log line shows a byte that is not UTF-8 as an octal escape: a log rewrite gets no match error."""
+    """A log rewrite applies also to a value with bytes that are not UTF-8, and never writes the line without it."""
 
-    CONFIG = """
+    CONFIG = Stub.module(childs=(1, 1)) + """
 	regex-match-case = no
-	rewrite sanitize { rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***" }
-	log masked { destination = "$tmp/masked.log" rewrite = sanitize }
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	rewrite sanitize {
+		rewrite /debug (a+)+$$/ x
+		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
+	}
+	log masked {
+		destination = "$tmp/masked.log"
+		rewrite = sanitize
+		authentication format = "AUTH $${user} [$${umessage}]"
+	}
 	authorization log = masked
-	user alice { password login = clear pw }
+	authentication log = masked
 	profile shell { script { permit } }
 	ruleset { rule { script { profile = shell permit } } }
 """
 
-    def test_secret_is_masked(self):
-        args = ["service=shell", "cmd=username", b"cmd-arg=\xff", "cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2"]
-        self.assertEqual(self.connect().author("alice", args).status_name, "PASS_ADD")
-        log = self.wait_log("masked", "\tusername \\377 secret 0 ***\n")
-        self.assertNotIn("hunter2", log)
+    def setUp(self):
+        super().setUp()
+        self.stub = Stub(self.daemon)
+        self.stub.set(users={"alice": {"password": "pw"}})
+
+    def author(self, *args):
+        r = self.connect().author("alice", ["service=shell", "cmd=username"] + list(args))
+        self.assertEqual(r.status_name, "PASS_ADD")
+
+    def test_bytes_that_are_not_utf8(self):
+        """An overlong form, a surrogate, a code point above U+10FFFF and a single byte: each one is escaped."""
+        for raw, shown in ((b"\xc0\x80", r"\300\200"), (b"\xed\xa0\x80", r"\355\240\200"),
+                           (b"\xf4\x90\x80\x80", r"\364\220\200\200"), (b"\xff", r"\377")):
+            with self.subTest(raw=raw):
+                self.author(b"cmd-arg=" + raw, "cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2")
+                self.wait_log("masked", "\tusername %s secret 0 ***\n" % shown)
+        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+
+    def test_long_line(self):
+        """The rewrite result is longer than the first buffer of rewrite_log()."""
+        self.author("cmd-arg=secret", "cmd-arg=0", "cmd-arg=hunter2", *["cmd-arg=" + "x" * 200] * 16)
+        self.wait_log("masked", "\tusername secret 0 *** " + "x" * 200)
+        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+
+    def test_match_error(self):
+        """A rewrite that stops with an error writes a fixed text in place of the line."""
+        r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
+        self.assertEqual(r.status_name, "PASS_ADD")
+        self.wait_log("masked", "(log rewrite error)")
+        self.assertNotIn(BACKTRACK, self.daemon.read_log("masked"))
+
+    def test_user_response_with_bytes_that_are_not_utf8(self):
+        """The line has the raw backend message: the rewrite runs on the line with escapes."""
+        self.stub.set(users={"alice": {"password": "pw"}}, message="secret 1 hunter2 \udcc0\udc80 \udcff")
+        self.assertEqual(self.connect().ascii_login("alice", "pw").status_name, "PASS")
+        self.wait_log("masked", r"AUTH alice [secret 1 *** \300\200 \377")
+        self.assertNotIn("hunter2", self.daemon.read_log("masked"))
+
+
+@needs_loopback_net
+class RewriteUserError(DaemonTestCase):
+    """A user rewrite that stops with an error cannot map the name: the request fails, with no other user."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	login backend = mavis
+	pap backend = mavis
+	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
+	device customer {
+		address = 127.0.0.62
+		key = tactest
+		script { rewrite user = tenant }
+	}
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+"""
+
+    def setUp(self):
+        super().setUp()
+        Stub(self.daemon).set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}})
+
+    def test_login_fails(self):
+        self.assertEqual(self.connect(source="127.0.0.62").pap("alice", "pw").status_name, "PASS")
+        self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+        self.wait_log("authentication", "\tbob\\377\ttty0\t127.0.0.1\tpap login failed")
+
+    def test_authorization_fails(self):
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author("alice", ["service=shell", "cmd="]).status_name, "PASS_ADD")
+        c = self.connect(source="127.0.0.62")
+        self.assertEqual(c.author(b"bob\xff", ["service=shell", "cmd="]).status_name, "FAIL")
 
 
 class MfaUserFilter(DaemonTestCase):
