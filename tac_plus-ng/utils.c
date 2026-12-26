@@ -2207,7 +2207,28 @@ static char *escape_non_ascii(mem_t *mem, char *in, size_t *len)
     return out;
 }
 
-#define REWRITE_LOG_ERROR "(log rewrite error)"
+#define REWRITE_LOG_RESULT_MAX (64 * LOG_LINE_MAX)	// a larger rewrite result is an error
+
+// a copy of s cut to LOG_LINE_MAX bytes; the line feed at the end of line stays
+static char *cut_log_line(mem_t *mem, char *s, size_t s_len, int lf, size_t *len)
+{
+    if (s_len > LOG_LINE_MAX) {
+	s_len = LOG_LINE_MAX - lf;
+	if (lf)
+	    s[s_len++] = '\n';
+    }
+    *len = s_len;
+    return mem_strndup(mem, (u_char *) s, s_len);
+}
+
+static int rewrite_log_expr(tac_rewrite_expr *e, char *in, PCRE2_UCHAR *out, PCRE2_SIZE *outlen)
+{
+    pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
+    int rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in, PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
+			      match_data, NULL, e->replacement, PCRE2_ZERO_TERMINATED, out, outlen);
+    pcre2_match_data_free(match_data);
+    return rc;
+}
 
 static char *rewrite_log(tac_session *session, struct context *ctx, struct logfile *lf, char *in, size_t *len)
 {
@@ -2217,12 +2238,13 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
     mem_t *mem = session ? session->mem : (ctx ? ctx->mem : NULL);
     int escaped = 0;
     for (tac_rewrite_expr *e = lf->rewrite->expr; e;) {
-	PCRE2_UCHAR outbuf[LOG_LINE_MAX];
-	PCRE2_SIZE outlen = sizeof(outbuf);
-	pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(e->code, NULL);
-	int rc = pcre2_substitute(e->code, (PCRE2_SPTR8) in,
-				  PCRE2_ZERO_TERMINATED, 0, PCRE2_SUBSTITUTE_EXTENDED, match_data, NULL, e->replacement, PCRE2_ZERO_TERMINATED, outbuf, &outlen);
-	pcre2_match_data_free(match_data);
+	PCRE2_UCHAR sbuf[LOG_LINE_MAX], *outbuf = sbuf;
+	PCRE2_SIZE outlen = sizeof(sbuf);
+	int rc = rewrite_log_expr(e, in, outbuf, &outlen);
+	if (rc == PCRE2_ERROR_NOMEMORY && outlen <= REWRITE_LOG_RESULT_MAX) {	// outlen is the size that the result needs
+	    outbuf = malloc(outlen);
+	    rc = outbuf ? rewrite_log_expr(e, in, outbuf, &outlen) : PCRE2_ERROR_NOMEMORY;
+	}
 	report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: '%s' <=> '%s' = %d", e->name, in, rc);
 	if (rc <= PCRE2_ERROR_UTF8_ERR1 && rc >= PCRE2_ERROR_UTF8_ERR21 && !escaped) {
 	    // a byte that is not UTF-8: all expressions run again on the line with escapes
@@ -2231,22 +2253,27 @@ static char *rewrite_log(tac_session *session, struct context *ctx, struct logfi
 	    e = lf->rewrite->expr;
 	    continue;
 	}
-	if (rc < 0) {		// never the line without the rewrite; a result larger than LOG_LINE_MAX is an error too
-	    size_t in_len = strlen(in);
-	    int nl = in_len && in[in_len - 1] == '\n';
-	    *len = sizeof(REWRITE_LOG_ERROR) - 1 + nl;
-	    return mem_strdup(mem, nl ? (char *) REWRITE_LOG_ERROR "\n" : (char *) REWRITE_LOG_ERROR);
-	}
-	if (rc > 0) {
-	    if (outlen < 1) {
+	size_t in_len = strlen(in);
+	int nl = in_len && in[in_len - 1] == '\n';
+	char *out = NULL;
+	if (rc < 0) {
+	    // never the line without the rewrite; the user name stays out, a rewrite can be there to hide it
+	    char buf[200];
+	    *len = (size_t) snprintf(buf, sizeof(buf), "(log rewrite error: device %s session %.8x)%s",
+				     ctx ? ctx->device_addr_ascii.txt : "-", session ? ntohl(session->session_id) : 0, nl ? "\n" : "");
+	    out = mem_strndup(mem, (u_char *) buf, *len);
+	} else if (rc > 0) {
+	    if (outlen < 1)
 		*len = 0;
-		return NULL;
+	    else {
+		out = cut_log_line(mem, (char *) outbuf, outlen, nl, len);
+		report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting log string to '%s'", out);
 	    }
-	    char *out = mem_strndup(mem, outbuf, outlen);
-	    report(session, LOG_DEBUG, DEBUG_REGEX_FLAG, "pcre2: setting log string to '%s'", out);
-	    *len = outlen;
-	    return out;
 	}
+	if (outbuf != sbuf)
+	    free(outbuf);
+	if (rc != 0)
+	    return out;
 	e = e->next;
     }
     return in;

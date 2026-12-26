@@ -571,7 +571,7 @@ class LogRewrite(DaemonTestCase):
 	pap backend = mavis
 	rewrite sanitize {
 		rewrite /debug (a+)+$$/ x
-		rewrite /(dup .*)/ "$$1$$1$$1"
+		rewrite /(dup .*) (secret) (\\w+)/ "$$1$$1$$1 $$2 ***"
 		rewrite /(secret) (\\d) (\\w+)/ "$$1 $$2 ***"
 	}
 	log masked {
@@ -613,16 +613,22 @@ class LogRewrite(DaemonTestCase):
         self.assertNotIn("hunter2", self.daemon.read_log("masked"))
 
     def test_result_larger_than_a_log_line(self):
-        """A rewrite result larger than a log line (8000 bytes) writes the fixed text, with the line feed."""
-        self.author("cmd-arg=dup", *["cmd-arg=" + "z" * 200] * 16)
-        log = self.wait_log("masked", "(log rewrite error)\n")
-        self.assertNotIn("z" * 200, log)
+        """A rewrite result larger than a log line (8000 bytes) is cut, with the line feed, after the rewrite."""
+        self.author("cmd-arg=dup", *["cmd-arg=" + "z" * 200] * 16, "cmd-arg=secret", "cmd-arg=hunter2")
+        log = self.wait_log("masked", "\tusername dup " + "z" * 200)
+        line = [l for l in log.splitlines(keepends=True) if "username dup" in l][0]
+        self.assertTrue(line.endswith("\n"), line[-100:])
+        body = re.sub(r"^\S+ \S+ \S+ ", "", line).rstrip("\n")  # the time stamp and the line feed come from the log, not the rewrite
+        self.assertLessEqual(len(body), 8000)
+        self.assertGreater(len(body), 7900)
+        self.assertNotIn("hunter2", log)
+        self.assertNotIn("log rewrite error", log)
 
     def test_match_error(self):
-        """A rewrite that stops with an error writes a fixed text in place of the line."""
+        """A rewrite that stops with an error writes a fixed text with the device and the session in place of the line."""
         r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
         self.assertEqual(r.status_name, "PASS_ADD")
-        self.wait_log("masked", "(log rewrite error)")
+        self.wait_log("masked", "(log rewrite error: device 127.0.0.1 session ")
         self.assertNotIn(BACKTRACK, self.daemon.read_log("masked"))
 
     def test_user_response_with_bytes_that_are_not_utf8(self):
