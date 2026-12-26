@@ -459,6 +459,7 @@ struct realm {
 	TRISTATE(mavis_mschap);
 	TRISTATE(mavis_pap_prefetch);
 	TRISTATE(mavis_login_prefetch);
+	TRISTATE(mavis_crl);
 	TRISTATE(script_profile_parent_first);
 	TRISTATE(script_host_parent_first);
 	TRISTATE(script_realm_parent_first);
@@ -637,6 +638,28 @@ struct autonumber;
 
 typedef struct tac_profile tac_profile;
 
+#ifdef WITH_SSL
+struct tls_data {
+    str_t tls_conn_version;
+    str_t tls_conn_cipher;
+    str_t tls_peer_cert_issuer;
+    str_t tls_peer_cert_aki;
+    str_t tls_peer_cert_subject;
+    str_t tls_conn_cipher_strength;
+    str_t tls_peer_cn;
+    str_t tls_peer_serial;
+    str_t tls_psk_identity;
+    str_t tls_sni;
+    str_t tls_conn_error;
+    str_t tls_conn_error_code;
+    str_t tls_peer_cert_verify;
+    str_t tls_peer_cert_verify_code;
+    char **tls_peer_cert_san;
+    size_t tls_peer_cert_san_count;
+    struct fingerprint *fingerprint;
+};
+#endif
+
 struct tac_session {
     struct context *ctx;
     mem_t *mem;
@@ -719,6 +742,15 @@ struct tac_session {
 	    char *mfa_msg;
 	};
     };
+#ifdef WITH_SSL
+    struct {
+	u_char state[EAP_STATE_LEN];	// the eap_session can end while MAVIS answers: look it up again
+	size_t state_len;
+	u_char identifier;
+	char *identity;
+	size_t identity_len;
+    } eap;
+#endif
     struct {
 	BISTATE(nac_addr_valid);
 	BISTATE(flag_mavis_info);
@@ -763,6 +795,9 @@ struct tac_session {
     time_t password_expiry;
     char *correlation_id;
     u_long mavis_latency;
+#ifdef WITH_SSL
+    struct tls_data *tls_data;
+#endif
 };
 
 struct user_profile_cache {
@@ -826,28 +861,12 @@ struct context {
     struct radius_data *radius_data;
 #ifdef WITH_SSL
     SSL *tls;
-    str_t tls_conn_version;
-    str_t tls_conn_cipher;
-    str_t tls_peer_cert_issuer;
-    str_t tls_peer_cert_aki;
-    str_t tls_peer_cert_subject;
-    str_t tls_conn_cipher_strength;
-    str_t tls_peer_cn;
-    str_t tls_peer_serial;
-    str_t tls_psk_identity;
+    struct tls_data *tls_data;
     ssize_t tls_hello_peeked;	// > 0 while the daemon waits for the rest of the first TLS record
-    str_t tls_sni;
-    str_t tls_conn_error;
-    str_t tls_conn_error_code;
-    str_t tls_peer_cert_verify;
-    str_t tls_peer_cert_verify_code;
-    char **tls_peer_cert_san;
-    size_t tls_peer_cert_san_count;
     BIO *rbio;
     uint64_t dtls_bytes_in;	// while dtls_pending: the bytes from the peer, and those to it
     uint64_t dtls_bytes_out;
     time_t dtls_cookie_at;	// DTLSv1_listen() checks the cookie with the keys of this time (dtls_hello_check())
-    struct fingerprint *fingerprint;
 #endif
     u_int tls_versions;
 
@@ -970,6 +989,7 @@ size_t rad_strip_user_name(tac_session *);
 size_t rad_eap_effective_payload_len(tac_session *, u_char);
 int rad_eap_reply_room(tac_session *, u_char, size_t, size_t, size_t *);
 int rad_eap_reply_fits(tac_session *, u_char, size_t, size_t);
+void eap_identity_authorize_final(tac_session *session);
 #endif
 
 int tac_exit(int) __attribute__((noreturn));
@@ -989,7 +1009,7 @@ void authen(tac_session *, tac_pak_hdr *);
 void rad_authen(tac_session *);
 void authen_init(void);
 #ifdef WITH_SSL
-enum token eap_authorize(tac_session * session, char **resp, enum hint_enum * hint);
+void eap_authorize(tac_session * session);
 #endif
 #ifdef WITH_CRYPTO
 int rad_add_mppe_key(tac_session * session, const u_char * key, size_t key_len, u_char attribute);
@@ -1061,6 +1081,9 @@ int memcmp_const_time(const void *, const void *, size_t);
 void cleanse_string(char *);
 struct log_item *parse_log_format(struct sym *, mem_t *);
 
+#ifdef WITH_SSL
+void fill_tls_data(mem_t *mem, struct tls_data *tls_data, X509 *cert, int san_too);
+#endif
 void mavis_lookup(tac_session *, void (*)(tac_session *), const char *const, enum pw_ix);
 void mavis_session_cancel(tac_session *);
 void mavis_dacl_lookup(tac_session *, void (*)(tac_session *), const char *const);

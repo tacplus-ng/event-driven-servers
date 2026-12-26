@@ -142,6 +142,7 @@ buffer				S_buffer
 bye				S_bye
 ca-file				S_cafile
 ca-path				S_capath
+crl				S_crl
 crl-dir				S_crldir
 cache				S_cache
 caseless			S_caseless
@@ -487,12 +488,21 @@ tls.peer.cert.sha256		S_tls_peer_cert_sha256
 tls.peer.cert.validation	S_tls_peer_cert_validation
 tls.peer.cert.rpk		S_tls_peer_cert_rpk
 tls.peer.cn			S_tls_peer_cn
+tls.peer.cert.verify		S_tls_peer_cert_verify
+tls.peer.cert.verify.code	S_tls_peer_cert_verify_code
+#
+tls.client.cert.issuer		S_tls_client_cert_issuer
+tls.client.cert.subject		S_tls_client_cert_subject
+tls.client.cn			S_tls_client_cn
+tls.client.cert.sha1		S_tls_client_cert_sha1
+tls.client.cert.sha256		S_tls_client_cert_sha256
+tls.client.cert.verify		S_tls_client_cert_verify
+tls.client.cert.verify.code	S_tls_client_cert_verify_code
+#
 tls.psk.identity		S_tls_psk_identity
 tls.conn.sni			S_tls_conn_sni
 tls.conn.error			S_tls_conn_error
 tls.conn.error.code		S_tls_conn_error_code
-tls.peer.cert.verify		S_tls_peer_cert_verify
-tls.peer.cert.verify.code	S_tls_peer_cert_verify_code
 tls.client.cert.type		S_tls_client_cert_type
 tls.server.cert.type		S_tls_server_cert_type
 x509				S_x509

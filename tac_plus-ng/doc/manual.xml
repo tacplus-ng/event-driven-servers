@@ -1217,6 +1217,12 @@ device router.example.com {
                 </row>
                 <row>
                   <entry>
+                    <literal>${tls.peer.cn}</literal>
+                  </entry>
+                  <entry>TLS peer certificate Common Name (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
                     <literal>${tls.peer.cert.issuer}</literal>
                   </entry>
                   <entry>TLS Peer Certificate Issuer (requires OpenSSL)</entry>
@@ -1241,15 +1247,39 @@ device router.example.com {
                 </row>
                 <row>
                   <entry>
-                    <literal>${tls.conn.cipher.strength}</literal>
+                    <literal>${tls.client.cn}</literal>
                   </entry>
-                  <entry>TLS Connection Cipher Strength (requires OpenSSL)</entry>
+                  <entry>EAP-TLS client certificate Common Name (requires OpenSSL)</entry>
                 </row>
                 <row>
                   <entry>
-                    <literal>${tls.peer.cn}</literal>
+                    <literal>${tls.client.cert.issuer}</literal>
                   </entry>
-                  <entry>TLS peer certificate Common Name (requires OpenSSL)</entry>
+                  <entry>EAP-TLS client Certificate Issuer (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.sha1}</literal>
+                  </entry>
+                  <entry>EAP-TLS client Certificate SHA1 fingerprint (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.sha256}</literal>
+                  </entry>
+                  <entry>EAP-TLS client Certificate SHA256 fingerprint (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.client.cert.subject}</literal>
+                  </entry>
+                  <entry>EAP-TLS client Certificate Subject (requires OpenSSL)</entry>
+                </row>
+                <row>
+                  <entry>
+                    <literal>${tls.conn.cipher.strength}</literal>
+                  </entry>
+                  <entry>TLS Connection Cipher Strength (requires OpenSSL)</entry>
                 </row>
                 <row>
                   <entry>
@@ -2128,6 +2158,14 @@ enable user acl = custom_enable_acl</screen>
                 In both cases, the daemon checks the account validity dates in the final reply for a user from MAVIS.</para>
             <para>This directive implies <literal>user backend =
                 mavis</literal>.</para>
+          </listitem>
+          <listitem>
+            <para>
+              <literal>crl backend = mavis</literal>
+            </para>
+            <para>Send peer or client certificate data to the MAVIS backend for validation.
+                This is standard for peers and clients handled by MAVIS, and this option enables it
+                for locally configured devices and users, too.</para>
           </listitem>
           <listitem>
             <para><literal>mavis module</literal><emphasis>module</emphasis><literal> { </literal> ...
@@ -4127,6 +4165,36 @@ set radius[Cisco:Cisco-AVPair] = "ip:inacl#2=permit ip any any"</screen>
                   <literal>== != =~ !~</literal>
                 </entry>
                 <entry>String or REGEX</entry>
+                <entry>EAP-TLS specific data</entry>
+              </row>
+              <row>
+                <entry>
+                  <literal>tls.client.cert.issuer</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>EAP-TLS specific data</entry>
+              </row>
+              <row>
+                <entry>
+                  <literal>tls.client.cert.subject</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
+                <entry>EAP-TLS specific data</entry>
+              </row>
+              <row>
+                <entry>
+                  <literal>tls.client.cn</literal>
+                </entry>
+                <entry>
+                  <literal>== != =~ !~</literal>
+                </entry>
+                <entry>String or REGEX</entry>
                 <entry>TLS specific data</entry>
               </row>
               <row>
@@ -5960,7 +6028,7 @@ radius.dictionary cisco 9 {
     </section>
     <section>
       <title>RADIUS EAP-TLS</title>
-      <para><emphasis role="bold">tac_plus-ng</emphasis> can terminate EAP-TLS for RADIUS clients: the NAS forwards EAP-Message attributes in Access-Requests, the daemon runs the TLS handshake with the EAP peer, maps the peer certificate to a configured user, and returns EAP-Success or EAP-Failure together with 802.1X keying material. EAP-TLS is the only supported EAP method; EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, and EAP is never proxied or passed through to an external EAP server. This feature requires a build with OpenSSL support.</para>
+      <para><emphasis role="bold">tac_plus-ng</emphasis> can terminate EAP-TLS for RADIUS clients: the NAS forwards EAP-Message attributes in Access-Requests, the daemon runs the TLS handshake with the EAP peer, maps the peer certificate to a known user, and returns EAP-Success or EAP-Failure together with 802.1X keying material. EAP-TLS is the only supported EAP method; EAP-MD5, EAP-PEAP, and EAP-TTLS are not implemented, and EAP is never proxied or passed through to an external EAP server. This feature requires a build with OpenSSL support.</para>
       <para>A build configured with <literal>--with-ssl --without-crypto</literal> is accepted, but the MS-MPPE key attributes are compiled out: EAP-Success will not carry MS-MPPE-Recv-Key or MS-MPPE-Send-Key, so the NAS cannot derive 802.1X session keys. A warning is logged when an EAP realm is configured in such a build. That configuration is not recommended for EAP deployments.</para>
       <para>EAP is enabled per realm with an <literal>eap</literal> block; the block is accepted at top level (the default realm) and inside <literal>realm</literal> blocks. A realm inherits the EAP settings it does not set from its parent realm, with one exception: a realm with its own <literal>eap</literal> block does not inherit <literal>verify-client</literal> or <literal>eap-identity-source</literal>, and uses the defaults (<literal>verify-client = yes</literal>, <literal>eap-identity-source = cert-cn</literal>) unless its block sets them. A lab-only parent block therefore cannot weaken a child realm that has its own EAP configuration. A child realm disables EAP inherited from its parent with <literal>eap = no</literal>.</para>
 
@@ -6047,8 +6115,8 @@ server: EAP-Success</screen>
 
       <section>
         <title>Authorization, MFA, and Accounting Behavior</title>
-        <para>After the handshake completes, the certificate identity is mapped to a user and the request runs through the same host ACL, ruleset, user expiry, and profile evaluation as the password-based RADIUS path. A successful Access-Accept carries User-Name (1) with the certificate identity in lower case, as RFC 2865 5.1 recommends; Access-Reject does not carry User-Name. Profile scripts can add RADIUS attributes to the Access-Accept, including Cisco-AVPair values. EAP-TLS authorization uses local user lookup only: it does not run MAVIS authentication and does not prefetch MAVIS information. A user whose login credential is MAVIS (<literal>password login = mavis</literal>) is rejected with EAP-Failure because MAVIS cannot be challenged inside EAP-TLS. Explicit <literal>login = deny</literal> and <literal>login = error</literal> credentials are also rejected; unlike the password paths, the EAP path does not send a RADIUS Protocol-Error, it sends EAP-Failure in an Access-Reject. A user with no login credential configured remains usable, because the verified client certificate is the credential for EAP-TLS. This includes the default MAVIS placeholder that a realm with <literal>login backend = mavis</literal> gives every user without a <literal>password login</literal>; only an explicit <literal>password login = mavis</literal> is rejected. A user that MAVIS created or cached, for example after a password login, is always rejected with EAP-Failure, so the result of an EAP-TLS login does not depend on an earlier password login. A certificate identity with no matching user is rejected with EAP-Failure and logged as an unknown user.</para>
-        <para>MFA cannot be challenged inside EAP-TLS in this phase. If the selected host or user requires MFA, EAP authentication is rejected with EAP-Failure rather than silently bypassing the second factor. There is no option to disable this check.</para>
+        <para>After the handshake completes, the certificate identity is mapped to a user and the request runs through the same host ACL, ruleset, user expiry, and profile evaluation as the password-based RADIUS path. A successful Access-Accept carries User-Name (1) with the certificate identity in lower case, as RFC 2865 5.1 recommends; Access-Reject does not carry User-Name. Profile scripts can add RADIUS attributes to the Access-Accept, including Cisco-AVPair values. EAP-TLS authorization uses both local and backend (MAVIS) user lookup. Explicit <literal>login = deny</literal> and <literal>login = error</literal> credentials are rejected; unlike the password paths, the EAP path does not send a RADIUS Protocol-Error, it sends EAP-Failure in an Access-Reject. A user with no login credential configured remains usable, because the verified client certificate is the credential for EAP-TLS. A certificate identity with no matching user is rejected with EAP-Failure and logged as an unknown user.</para>
+        <para>MFA can be challenged inside EAP-TLS.</para>
         <para>The EAP path bypasses the RADIUS DACL check and the DNS reverse-mapping logic used by the password-based path. Downloadable ACLs (DACLs), CoA, and scripts that depend on <literal>nac_dns_name</literal> therefore see different behavior for EAP requests; if any of these becomes required for EAP, it needs a follow-up rather than a silent semantic change.</para>
       </section>
 

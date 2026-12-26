@@ -132,6 +132,7 @@ struct eap_session {
 #define EAP_F_IDENTITY_REQUESTED 0x80
 #define EAP_F_FIRST_PENDING 0x100	/* no State-bearing request seen yet */
 #define EAP_F_NAS_80211     0x200	/* NAS-Port-Type 19: IEEE 802.11 */
+#define EAP_F_AUTHZ_PENDING 0x400
 
     enum eap_tls_state tls_state;
     str_t identity;		/* EAP-Response/Identity, unauthenticated */

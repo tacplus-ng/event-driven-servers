@@ -435,6 +435,7 @@ void complete_realm(tac_realm *r)
 	RS(default_host->type6key, NULL);
 	RS(default_host->tacngkey, NULL);
 	RS(tls_psk_key_exchange, S_unknown);
+	RS(mavis_crl, TRISTATE_DUNNO);
 	RS(eap, TRISTATE_DUNNO);
 	RS(eap_cert, NULL);
 	RS(eap_key, NULL);
@@ -1040,7 +1041,7 @@ struct fingerprint *lookup_fingerprint(struct context *ctx)
 {
     for (tac_realm * r = ctx->realm; r; r = r->parent)
 	if (r->fingerprints)
-	    for (struct fingerprint * fp = ctx->fingerprint; fp; fp = fp->next) {
+	    for (struct fingerprint * fp = ctx->tls_data->fingerprint; fp; fp = fp->next) {
 		struct fingerprint *res = RB_lookup(r->fingerprints, fp);
 		if (res)
 		    return res;
@@ -2651,8 +2652,13 @@ void parse_decls_real(struct sym *sym, tac_realm *r)
 	    }
 	    sym_get(sym);	/* skip closebra */
 	    continue;
-#endif
-#if defined(WITH_SSL)
+	case S_crl:
+	    sym_get(sym);
+	    parse(sym, S_backend);
+	    parse(sym, S_equal);
+	    parse(sym, S_mavis);
+	    r->mavis_crl = TRISTATE_YES;
+	    continue;
 	case S_tls:
 	    sym_get(sym);
 	    switch (sym->code) {
@@ -3337,6 +3343,9 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
 	return NULL;
     str_t priv_lvl = { .txt = (char *) &session->priv_lvl, .len = sizeof(session->priv_lvl) };
     str_t host = { .txt = (char *) &session->host, .len = sizeof(session->host) };
+#ifdef WITH_SSL
+    str_t no_tls = { 0 };
+#endif
     // a rewrite in the ruleset changes the user name only if no device script did
     char rewritten = session->username_rewritten;
     str_t rewritten_s = { .txt = &rewritten, .len = 1 };
@@ -3344,6 +3353,10 @@ static char *user_profile_key(tac_session *session, size_t *key_len)
 	&rewritten_s, &session->nac_dns_name, &session->ctx->device_dns_name, &host, &priv_lvl, &session->service, &session->protocol,
 	or_none(session->type), or_none(session->authen_action), or_none(session->authen_type), or_none(session->authen_service),
 	or_none(session->authen_method)
+#ifdef WITH_SSL
+	, session->tls_data ? &session->tls_data->tls_peer_cert_issuer : &no_tls,
+	session->tls_data ? &session->tls_data->tls_peer_serial : &no_tls
+#endif
     };
     size_t n = 0;
     for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++)
@@ -6255,10 +6268,13 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 #if defined(WITH_SSL)
     case S_tls_conn_version:
     case S_tls_conn_cipher:
+    case S_tls_peer_cn:
     case S_tls_peer_cert_issuer:
     case S_tls_peer_cert_subject:
+    case S_tls_client_cn:
+    case S_tls_client_cert_issuer:
+    case S_tls_client_cert_subject:
     case S_tls_conn_cipher_strength:
-    case S_tls_peer_cn:
     case S_tls_psk_identity:
 #endif
 	m = mavis_cond_new(sym, mem, S_equal);
@@ -6542,6 +6558,7 @@ static struct mavis_cond *tac_script_cond_parse_r(struct sym *sym, mem_t *mem, t
 #if defined(WITH_SSL)
 			   S_tls_conn_version, S_tls_conn_cipher,
 			   S_tls_peer_cert_issuer, S_tls_peer_cert_subject, S_tls_conn_cipher_strength, S_tls_peer_cn, S_tls_psk_identity, S_radius,
+			   S_tls_client_cert_issuer, S_tls_client_cert_subject, S_tls_client_cn,
 #endif
 			   S_unknown);
     }
@@ -6741,26 +6758,45 @@ static int tac_script_cond_eval(tac_session *session, struct mavis_cond *m, enum
 	    v = &session->ctx->vrf;
 	    break;
 #if defined(WITH_SSL)
-	case S_tls_conn_version:
-	    v = &session->ctx->tls_conn_version;
+	case S_tls_conn_version:	// connection fields: from the context, also in an EAP session
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_conn_version;
 	    break;
 	case S_tls_conn_cipher:
-	    v = &session->ctx->tls_conn_cipher;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_conn_cipher;
 	    break;
 	case S_tls_peer_cert_issuer:
-	    v = &session->ctx->tls_peer_cert_issuer;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_peer_cert_issuer;
 	    break;
 	case S_tls_peer_cert_subject:
-	    v = &session->ctx->tls_peer_cert_subject;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_peer_cert_subject;
+	    break;
+	case S_tls_client_cert_issuer:
+	    if (session->tls_data)
+		v = &session->tls_data->tls_peer_cert_issuer;
+	    break;
+	case S_tls_client_cert_subject:
+	    if (session->tls_data)
+		v = &session->tls_data->tls_peer_cert_subject;
 	    break;
 	case S_tls_conn_cipher_strength:
-	    v = &session->ctx->tls_conn_cipher_strength;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_conn_cipher_strength;
 	    break;
 	case S_tls_peer_cn:
-	    v = &session->ctx->tls_peer_cn;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_peer_cn;
+	    break;
+	case S_tls_client_cn:
+	    if (session->tls_data)
+		v = &session->tls_data->tls_peer_cn;
 	    break;
 	case S_tls_psk_identity:
-	    v = &session->ctx->tls_psk_identity;
+	    if (session->ctx->tls_data)
+		v = &session->ctx->tls_data->tls_psk_identity;
 	    break;
 #endif
 	case S_conn_protocol:
@@ -7871,7 +7907,7 @@ static int psk_find_session_cb(SSL *ssl, const unsigned char *identity, size_t i
 
     *sess = nsession;
 
-    str_set(&ctx->tls_psk_identity, mem_strdup(ctx->mem, id), 0);
+    str_set(&ctx->tls_data->tls_psk_identity, mem_strdup(ctx->mem, id), 0);
 
     return 1;
 }
@@ -7898,7 +7934,7 @@ static unsigned int psk_server_cb(SSL *ssl, const char *identity, unsigned char 
 
     memcpy(psk, key->txt, key->len);
 
-    str_set(&ctx->tls_psk_identity, mem_strdup(ctx->mem, (char *) identity), 0);
+    str_set(&ctx->tls_data->tls_psk_identity, mem_strdup(ctx->mem, (char *) identity), 0);
 
     return key->len;
 }
@@ -8245,7 +8281,7 @@ static int sni_cb(SSL *ssl, int *al, void *arg __attribute__((unused)))
 {
     struct context *ctx = SSL_get_app_data(ssl);
     const char *servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
-    tac_realm *r = servername ? lookup_sni(servername, strlen(servername), ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len) : NULL;
+    tac_realm *r = servername ? lookup_sni(servername, strlen(servername), ctx->realm, &ctx->tls_data->tls_sni.txt, &ctx->tls_data->tls_sni.len) : NULL;
 
     if (!r)
 	goto fatal;
@@ -8300,7 +8336,7 @@ static int client_hello_cb(SSL *ssl, int *al, void *arg)
     if (ext_len < 5 || ((size_t) ext[0] << 8 | ext[1]) != ext_len - 2 || ext[2] != TLSEXT_NAMETYPE_host_name
 	|| ((size_t) ext[3] << 8 | ext[4]) != ext_len - 5)
 	return SSL_CLIENT_HELLO_SUCCESS;
-    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_sni.txt, &ctx->tls_sni.len);
+    tac_realm *r = lookup_sni((const char *) ext + 5, ext_len - 5, ctx->realm, &ctx->tls_data->tls_sni.txt, &ctx->tls_data->tls_sni.len);
     if (!r)
 	return SSL_CLIENT_HELLO_SUCCESS;
     ctx->realm = r;		// a refused version is logged in this realm

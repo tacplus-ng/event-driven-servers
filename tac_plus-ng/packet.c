@@ -1706,6 +1706,9 @@ static int rad_eap_read(struct context *ctx, rad_pak_hdr *pak)
 {
     tac_session *old = RB_lookup_session(ctx->sessions,
 					 ctx->radius_1_1 ? pak->token : RAD_PAK_SESSIONID(pak));
+    if (old && old->mavis_pending)
+	return 0;// a retransmission while MAVIS answers: the answer completes the first request
+
     if (old)
 	/* Remove the stale session, but do not let cleanup_session() free the
 	   context: we still need ctx->in and ctx below to build the new
