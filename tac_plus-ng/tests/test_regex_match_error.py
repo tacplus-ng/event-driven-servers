@@ -529,7 +529,6 @@ class RadiusMfaAcl(DaemonTestCase):
 
 
 @needs_loopback_net
-@needs_loopback_net
 class RadiusDenyRegex(DaemonTestCase):
     """RADIUS PAP and a deny regex with ".*" on an attribute with a byte that is not UTF-8: Access-Reject."""
 
@@ -586,7 +585,12 @@ class RadiusLogRewriteError(DaemonTestCase):
 		rewrite = sanitize
 		radius.access format = "RAD $${device.address} $${user}"
 	}
+	log plain {
+		destination = "$tmp/plain.log"
+		radius.access format = "RAD $${session.id} $${user}"
+	}
 	radius.access log = masked
+	radius.access log = plain
 	profile rad { script { permit } }
 	ruleset { rule { script { profile = rad permit } } }
 """ % eap.DICTIONARY
@@ -597,7 +601,8 @@ class RadiusLogRewriteError(DaemonTestCase):
         self.assertEqual(c.access_request("bob", "pw", nas, message_authenticator=True).code_name, "Access-Accept")
         self.wait_log("masked", "RAD 192.0.2.50 bob\n")
         c.access_request(BACKTRACK, "pw", nas, message_authenticator=True)
-        self.wait_log("masked", "(log rewrite error: device 192.0.2.50 session ")
+        session = re.search(r"RAD ([0-9a-f]{8}) a+!", self.wait_log("plain", BACKTRACK)).group(1)
+        self.wait_log("masked", "(log rewrite error: device 192.0.2.50 session %s)\n" % session)
 
 
 class LogRewrite(DaemonTestCase):
@@ -700,9 +705,9 @@ class LogRewrite(DaemonTestCase):
 
     def test_match_error(self):
         """A rewrite that stops with an error writes a fixed text with the device and the session in place of the line."""
-        r = self.connect().author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK])
-        self.assertEqual(r.status_name, "PASS_ADD")
-        self.wait_log("masked", "(log rewrite error: device 127.0.0.1 session ")
+        s = self.connect().session()
+        self.assertEqual(s.author("alice", ["service=shell", "cmd=debug", "cmd-arg=" + BACKTRACK]).status_name, "PASS_ADD")
+        self.wait_log("masked", "(log rewrite error: device 127.0.0.1 session %.8x)\n" % s.session_id)
         self.assertNotIn(BACKTRACK, self.daemon.read_log("masked"))
 
     def test_user_response_with_bytes_that_are_not_utf8(self):
@@ -815,6 +820,32 @@ class RewriteUserInMfaAcl(DaemonTestCase):
         self.stub.set(users={"cust1-alice": {"password": "pw"}, "bob\udcff": {"password": "pw"}},
                       result={"bob\udcff": "ERROR"})
         self.assertEqual(self.connect(source="127.0.0.62").pap(b"bob\xff", "pw").status_name, "FAIL")
+
+
+class RewriteUserInLogFilter(DaemonTestCase):
+    """A user rewrite in a log filter decides about the log line only: its error does not stop the next attempt of the login."""
+
+    CONFIG = Stub.module(childs=(1, 1)) + """
+	regex-match-case = no
+	user backend = mavis
+	login backend = mavis
+	password max-attempts = 2
+	rewrite tenant { rewrite /^.*$$/ cust1-$$0 }
+	log filtered {
+		destination = "$tmp/filtered.log"
+		filter { rewrite user = tenant permit }
+	}
+	authentication log = filtered
+	profile shell { script { permit } }
+	ruleset { rule { script { profile = shell permit } } }
+"""
+
+    def test_second_attempt(self):
+        Stub(self.daemon).set(users={"bob\udcff": {"password": "pw"}})
+        s = self.connect().session()
+        self.assertEqual(s.start(user=b"bob\xff").status_name, "GETPASS")
+        self.assertEqual(s.cont("wrong").status_name, "GETPASS")
+        self.assertEqual(s.cont("pw").status_name, "PASS")
 
 
 class MfaUserFilter(DaemonTestCase):

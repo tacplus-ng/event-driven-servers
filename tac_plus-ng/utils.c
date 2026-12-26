@@ -2282,10 +2282,11 @@ static int log_filter_drops(tac_session *session, struct mavis_action *filter)
 {
     if (!session)
 	return 0;
-    int bad_backend_data = session->bad_backend_data;
+    int bad_backend_data = session->bad_backend_data, username_rewrite_error = session->username_rewrite_error;
     session->bad_backend_data = 0;
     int drop = tac_script_eval_r(session, filter, S_realm) == S_deny && !session->bad_backend_data;
     session->bad_backend_data = bad_backend_data;
+    session->username_rewrite_error = username_rewrite_error;
     return drop;
 }
 
