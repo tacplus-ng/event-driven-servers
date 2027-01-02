@@ -569,6 +569,7 @@ struct tac_session {
     char *groupname_default;
     char *final_match;
     char *tag;			/* group membership selector */
+    char *client_tag;		/* the tag of the user name */
     char *password;
     char *password_new;
     char *password_bad;
@@ -759,6 +760,7 @@ void cfg_init(void);
 enum token tac_keycode(char *);
 char *eval_taglist(tac_session *, tac_user *);
 void set_taglist(tac_session *);
+void split_client_tag(tac_session *);
 enum token eval_host_acl(tac_session *);
 struct upwdat *eval_passwd_acl(tac_session *);
 #ifdef WITH_PCRE2

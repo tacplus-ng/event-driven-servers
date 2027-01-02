@@ -292,6 +292,7 @@ static tac_user *lookup_and_set_user(tac_session *session)
 
     if (session->user) {
 	hold_session_user(session);
+	set_taglist(session);
 	cfg_get_debug(session, &session->debug);
 	session->passwdp = eval_passwd_acl(session);
     }
@@ -346,10 +347,32 @@ static int query_mavis_info_pap(tac_session *session, void (*f)(tac_session *))
     return res;
 }
 
+// a copy: a later user name (GETUSER, default user) can release the buffer of this one
+void split_client_tag(tac_session *session)
+{
+    char *t = session->ctx->aaa_realm->separator ? strchr(session->username, session->ctx->aaa_realm->separator) : NULL;
+    if (session->tag != session->client_tag)
+	mem_free(session->mem, &session->tag);
+    mem_free(session->mem, &session->client_tag);
+    if (t) {
+	*t++ = 0;
+	session->client_tag = mem_strdup(session->mem, t);
+    }
+    session->tag = session->client_tag;
+}
+
+// the tag of the current profile, else of the client; a copy, as the profile can go before the session
 void set_taglist(tac_session *session)
 {
-    if (session->user)
-	session->tag = eval_taglist(session, session->user);
+    if (session->user) {
+	char *old = session->tag, *tag;
+	session->tag = session->client_tag;
+	tag = eval_taglist(session, session->user);
+	if (tag != session->client_tag)
+	    session->tag = (old && !strcmp(old, tag)) ? old : mem_strdup(session->mem, tag);
+	if (old != session->tag && old != session->client_tag)
+	    mem_free(session->mem, &old);
+    }
 }
 
 #ifdef WITH_CRYPTO
@@ -365,8 +388,6 @@ static void do_arap(tac_session *session)
 	return;
 
     if (session->user) {
-	set_taglist(session);
-
 	if (session->passwdp->passwd[PW_ARAP]->type != S_clear) {
 	    hint = hint_no_cleartext;
 	    res = TAC_PLUS_AUTHEN_STATUS_FAIL;
@@ -437,7 +458,6 @@ static void do_chap(tac_session *session)
 	return;
 
     if (session->user) {
-	set_taglist(session);
 	res = user_invalid(session->user, &hint);
 	if (res == TAC_PLUS_AUTHEN_STATUS_PASS) {
 	    if (session->passwdp->passwd[PW_CHAP]->type != S_clear) {
@@ -486,8 +506,6 @@ static void do_chap_out(tac_session *session)
 	return;
 
     if (session->user) {
-	set_taglist(session);
-
 	if (session->passwdp->passwd[PW_CHAP]->type != S_clear)
 	    hint = hint_no_cleartext;
 	else if (session->authen_data->data_len > 1 /* PPP id */) {
@@ -761,9 +779,7 @@ static void do_chpass(tac_session *session)
     if (!session->username[0] && session->authen_data->msg) {
 	mem_free(session->mem, &session->username);
 	session->username = session->authen_data->msg;
-	session->tag = strchr(session->username, session->ctx->aaa_realm->separator);
-	if (session->tag)
-	    *session->tag++ = 0;
+	split_client_tag(session);
 	session->authen_data->msg = NULL;
     }
     if (!session->username[0]) {
@@ -814,7 +830,6 @@ static void do_chpass(tac_session *session)
 	return;
 
     set_pwdat(session, &pwdat, &pw_ix);
-    set_taglist(session);
 
     if (!session->flag_mavis_auth && ((!session->ctx->aaa_realm->mavis_login_prefetch && !session->user) || (session->user && pw_ix == PW_MAVIS))) {
 	// the reply of a wrong old password: no reject banner before the backend checks the password
@@ -986,7 +1001,6 @@ static void do_enable_augmented(tac_session *session)
 	return;
 
     set_pwdat(session, &pwdat, &pw_ix);
-    set_taglist(session);
 
     if (session->username[0]) {
 	if (query_mavis_auth_login(session, do_enable_augmented, pw_ix))
@@ -1048,8 +1062,6 @@ static void do_enable(tac_session *session)
 	return;
     }
 
-    set_taglist(session);
-
     if (!session->enable) {
 	cfg_get_enable(session, &session->enable);
 	if (!session->enable)
@@ -1097,9 +1109,7 @@ static void do_ascii_login(tac_session *session)
 	mem_free(session->mem, &session->username);
 	session->username = session->authen_data->msg;
 	session->authen_data->msg = NULL;
-	session->tag = strchr(session->username, session->ctx->aaa_realm->separator);
-	if (session->tag)
-	    *session->tag++ = 0;
+	split_client_tag(session);
     }
 
     if (!session->username[0]) {
@@ -1137,7 +1147,6 @@ static void do_ascii_login(tac_session *session)
 
     pw_ix = PW_LOGIN;
     set_pwdat(session, &pwdat, &pw_ix);
-    set_taglist(session);
 
     if (query_mavis_auth_login(session, do_ascii_login, pw_ix))
 	return;
@@ -1221,9 +1230,7 @@ static void do_enable_getuser(tac_session *session)
 	mem_free(session->mem, &session->username);
 	session->username = session->authen_data->msg;
 	session->authen_data->msg = NULL;
-	session->tag = strchr(session->username, session->ctx->aaa_realm->separator);
-	if (session->tag)
-	    *session->tag++ = 0;
+	split_client_tag(session);
     }
 
     if (!session->username[0]) {
@@ -1249,8 +1256,6 @@ static void do_enable_getuser(tac_session *session)
 	    send_password_prompt(session, pw_ix, do_enable_getuser);
 	    return;
 	}
-
-	set_taglist(session);
 
 	if (session->user) {
 	    pw_ix = PW_LOGIN;
@@ -1399,8 +1404,6 @@ static void do_mschap(tac_session *session)
 	return;
 
     if (session->user) {
-	set_taglist(session);
-
 	if (session->passwdp->passwd[PW_MSCHAP]->type != S_clear)
 	    hint = hint_no_cleartext;
 	else if (session->authen_data->data_len == 1 /* PPP id */  + 8 /* challenge length */  + MSCHAP_DIGEST_LEN) {
@@ -1474,8 +1477,6 @@ static void do_mschapv2(tac_session *session)
 	return;
 
     if (session->user) {
-	set_taglist(session);
-
 	if (session->passwdp->passwd[PW_MSCHAP]->type != S_clear)
 	    hint = hint_no_cleartext;
 	else if (session->authen_data->data_len == 1 /* PPP id */  + 16 /* challenge length */  + MSCHAP_DIGEST_LEN) {
@@ -1529,7 +1530,6 @@ static void do_mschap_out(tac_session *session)
 	    hint = hint_no_cleartext;
 	else if (session->authen_data->data_len == 1 /* PPP id */  + 8 /* challenge length */) {
 
-	    set_taglist(session);
 	    res = user_invalid(session->user, &hint);
 
 	    if (res == TAC_PLUS_AUTHEN_STATUS_PASS)
@@ -1576,7 +1576,6 @@ static void do_login(tac_session *session)
     if (query_mavis_info_login(session, do_login))
 	return;
     set_pwdat(session, &pwdat, &pw_ix);
-    set_taglist(session);
 
     if (query_mavis_auth_login(session, do_login, pw_ix))
 	return;
@@ -1623,7 +1622,6 @@ static void do_pap(tac_session *session)
     if (query_mavis_info_pap(session, do_pap))
 	return;
     set_pwdat(session, &pwdat, &pw_ix);
-    set_taglist(session);
 
     if (query_mavis_auth_pap(session, do_pap, pw_ix))
 	return;
@@ -1647,7 +1645,6 @@ static void do_pap_out(tac_session *session)
 	return;
 
     if (session->user) {
-	set_taglist(session);
 	if (session->passwdp->passwd[PW_OPAP]->type != S_clear)
 	    hint = hint_no_cleartext;
 	else {
@@ -1912,9 +1909,7 @@ void authen(tac_session *session, tac_pak_hdr *hdr)
 	    u_char *p = (u_char *) start + TAC_AUTHEN_START_FIXED_FIELDS_SIZE;
 	    session->username = mem_strndup(session->mem, p, start->user_len);
 
-	    session->tag = strchr(session->username, session->ctx->aaa_realm->separator);
-	    if (session->tag)
-		*session->tag++ = 0;
+	    split_client_tag(session);
 	    p += start->user_len;
 	    session->nas_port = mem_strndup(session->mem, p, start->port_len);
 	    p += start->port_len;

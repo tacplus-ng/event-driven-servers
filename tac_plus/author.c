@@ -92,9 +92,7 @@ void author(tac_session * session, tac_pak_hdr * hdr)
     session->authen_type = pak->authen_type;
     session->authen_method = pak->authen_method;
     session->username = mem_strndup(session->mem, p, (int) pak->user_len);
-    session->tag = strchr(session->username, session->ctx->aaa_realm->separator);
-    if (session->tag)
-	*session->tag++ = 0;
+    split_client_tag(session);
     tac_rewrite_user(session);
     p += pak->user_len;
     session->nas_port = mem_strndup(session->mem, p, (int) pak->port_len);

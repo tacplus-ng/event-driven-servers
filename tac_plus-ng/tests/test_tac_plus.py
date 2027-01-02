@@ -2240,6 +2240,145 @@ class CachedUserInUse(TacPlusTestCase):
         self.assertEqual([e["type"] for e in stub.requests()], ["AUTH", "INFO"])
 
 
+class SessionTagAfterUserRebuild(TacPlusTestCase):
+    """The tag of a session outlives the user profile that set it.
+
+    The profile of a cached user, or with "prefetch" of the INFO answer, sets the tag t. The profile
+    of the AUTH or CHPW answer builds a new user, and the daemon frees the old one. session->tag
+    pointed into the old profile: the group mid has no tag, and selected its member group with a
+    read of released memory.
+    """
+
+    CONFIG = None
+    POLICY = """
+	acl = all-nas { nas = 0.0.0.0/0 }
+	group = plain { acl = deny all-nas }
+	group = t { }
+	group = mid { member = plain/t }
+"""
+    BACKEND = MAVIS_BACKEND.replace("mavis chpass", "mavis prefetch chpass")
+    FLOWS = ("pap", "login", "chpw", "enable")
+
+    def authenticate(self, d, user, password="pw"):
+        """The final status of the flow in the suffix of user (after "-", before a tag)."""
+        flow = user.split("*")[0].rsplit("-", 1)[1]
+        with d.connect() as c:
+            if flow == "pap":
+                r = c.pap(user, password)
+            elif flow == "login":
+                r = c.ascii_login(user, password)
+            elif flow == "enable":
+                r = c.enable(password, user=user)
+            else:
+                s = c.session()
+                r = s.dialog(s.start(user=user, action=2, authen_type=AUTHEN_TYPE_ASCII), {"GETDATA": [password], "GETPASS": ["new", "new"]})
+        return r.statuses[-1]
+
+    def check_flows(self, cache):
+        """Each flow has its own user; an authorization request first puts the user in the cache, if there is one."""
+        d = self.start_daemon(self.POLICY + cache + Stub.module(childs=(1, 1)) + self.BACKEND)
+        stub = Stub(d)
+        users = {f"{name}-{flow}": tag for name, tag in (("alice", "tag = t"), ("bob", "")) for flow in self.FLOWS}
+        stub.set(users={user: {"password": "pw", "new_password": "new", "profile": "{ enable = login %s member = mid }" % tag}
+                        for user, tag in users.items()})
+        for user, tag in users.items():
+            with d.connect() as c:
+                c.author(user, ["service=shell", "cmd="])
+            # bob has no tag: the group mid selects the group plain, which denies
+            self.assertEqual(self.authenticate(d, user), "PASS" if tag else "FAIL", user)
+        return [(e["user"], e["type"], e["result"]) for e in stub.requests()]
+
+    @staticmethod
+    def sent(name, mavistype):
+        """The access checks of a known user come before CHPW: bob (denied) gets no CHPW request."""
+        return not (name == "bob" and mavistype == "CHPW")
+
+    def test_no_cache(self):
+        """Each answer builds a session user, and the AUTH or CHPW answer frees the user of the INFO answer."""
+        steps = {"pap": ["AUTH"], "login": ["INFO", "AUTH"], "chpw": ["INFO", "CHPW"], "enable": ["INFO", "AUTH"]}
+        self.assertEqual(self.check_flows("\tcache timeout = 0\n"),
+                         [(f"{n}-{f}", t, "ACK") for n in ("alice", "bob") for f in steps for t in ["INFO"] + steps[f] if self.sent(n, t)])
+
+    def test_cache(self):
+        """The AUTH or CHPW answer replaces the cached user of the authorization request."""
+        steps = {"pap": "AUTH", "login": "AUTH", "chpw": "CHPW", "enable": "AUTH"}
+        self.assertEqual(self.check_flows(""), [(f"{n}-{f}", t, "ACK") for n in ("alice", "bob") for f in steps for t in ("INFO", steps[f]) if self.sent(n, t)])
+
+    def test_changed_profile(self):
+        """The tag comes from the profile of the last answer, else from the user name, never from the replaced profile."""
+        d = self.start_daemon(self.POLICY + Stub.module(childs=(1, 1)) + self.BACKEND)
+        stub = Stub(d)
+        users = [f"alice-{flow}" for flow in self.FLOWS]
+        stub.set(users={user: {"password": "pw", "new_password": "new", "profile": "{ enable = login tag = t member = mid }"} for user in users})
+        for user in users:
+            with d.connect() as c:
+                c.author(user, ["service=shell", "cmd="])
+        # the AUTH or CHPW answer replaces the cached profile with the tag t by a profile without a tag
+        stub.set(users={user: {"password": "pw", "new_password": "new", "profile": "{ enable = login member = mid }"} for user in users})
+        for user in users:
+            with self.subTest(user=user):
+                self.assertEqual(self.authenticate(d, user), "FAIL")
+        # the cached user and password, and the tag of the user name
+        with self.subTest(user="alice-login*t"):
+            self.assertEqual(self.authenticate(d, "alice-login*t"), "PASS")
+        steps = {"pap": "AUTH", "login": "AUTH", "chpw": "CHPW", "enable": "AUTH"}
+        self.assertEqual([(e["user"], e["type"], e["result"]) for e in stub.requests()],
+                         [(f"alice-{f}", "INFO", "ACK") for f in steps] + [(f"alice-{f}", t, "ACK") for f, t in steps.items()])
+
+    def test_default_user(self):
+        """The user name "*t" from a host with a default user: the default user keeps the tag t."""
+        d = self.start_daemon(self.POLICY + "\thost = nac { address = 192.0.2.1/32 default user = dave }\n"
+                              "\tuser = dave { login = clear pw member = mid }\n")
+        for user, status in (("*t", "PASS"), ("", "FAIL"), ("*plain", "FAIL")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, "pw", rem_addr="192.0.2.1").statuses, ["GETPASS", status])
+
+    def test_static_users(self):
+        """The handlers get the tag from the user lookup: CHAP, a user name from GETUSER, and the enable password of a group."""
+        d = self.start_daemon(self.POLICY.replace("group = t { }", "group = t { enable 15 = clear en }")
+                              + "\tuser = dave { login = clear pw chap = clear pw tag = t member = mid }\n"
+                              "\tuser = erin { login = clear pw chap = clear pw member = mid }\n")
+        for user, status in (("dave", "PASS"), ("erin", "FAIL"), ("erin*t", "PASS")):
+            with self.subTest(user=user):
+                with d.connect() as c:
+                    self.assertEqual(c.chap(user, "pw").status_name, status)
+                with d.connect() as c:
+                    self.assertEqual(c.ascii_login(user, "pw", user_in_start=False).statuses, ["GETUSER", "GETPASS", status])
+                with d.connect() as c:
+                    self.assertEqual(c.enable("en", user=user).statuses[-1], status)
+
+    @unittest.skipUnless(LINUX, "VmRSS from /proc/<pid>/status")
+    def test_getuser_answers_with_a_tag(self):
+        """Each GETUSER answer "*" + a long tag gives an empty user name: the session keeps no copy of the earlier tags."""
+        if "address" in sanitizers("tac_plus"):
+            self.skipTest("AddressSanitizer keeps released memory in its quarantine")
+        d = self.start_daemon(self.POLICY)
+        (worker,) = d.workers()
+
+        def rss_kb():
+            with open("/proc/%d/status" % worker) as f:
+                return next(int(line.split()[1]) for line in f if line.startswith("VmRSS:"))
+
+        with d.connect() as c:
+            s = c.session()
+            self.assertEqual(s.start(user="", authen_type=AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+            self.assertEqual(s.cont(user_msg="*" + "a" * 60000).status_name, "GETUSER")
+            before = rss_kb()
+            for _ in range(100):
+                self.assertEqual(s.cont(user_msg="*" + "a" * 60000).status_name, "GETUSER")
+            grown = rss_kb() - before
+        # 100 copies of 60 kB: about 6 MB
+        self.assertLess(grown, 2048, "the worker grew by %d kB" % grown)
+
+    def test_no_separator(self):
+        """With an empty "separation tag", the user name has no tag."""
+        d = self.start_daemon("\tseparation tag = \"\"\n" + self.POLICY + "\tuser = dave { login = clear pw member = mid }\n"
+                              "\tuser = dave*t { login = clear pw member = t }\n")
+        for user, status in (("dave", "FAIL"), ("dave*t", "PASS")):
+            with self.subTest(user=user), d.connect() as c:
+                self.assertEqual(c.ascii_login(user, "pw").statuses[-1], status)
+
+
 class RefusedAuthAfterACachedPassword(TacPlusTestCase):
     """After a password is in the cache, a login of another type sends AUTH: only an ACK answer permits it.
 
