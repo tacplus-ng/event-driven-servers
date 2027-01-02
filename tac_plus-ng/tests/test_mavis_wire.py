@@ -431,6 +431,16 @@ while True:
     os.write(1, struct.pack("!III", magic, len(out), 0) + out)
 """
 
+# A child that reads no request before argv[1] exists, then reads one byte, notes it in argv[2] and exits
+WAIT_CHILD = r"""
+import os, sys, time
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.01)
+if os.read(0, 1):
+    with open(sys.argv[2], "a") as f:
+        f.write("%d\n" % os.getpid())
+"""
+
 @unittest.skipUnless(os.path.exists(os.path.join(prefix(), "lib", "mavis", "libmavis_external-mt.so")),
                      "configure builds external-mt only if it finds pthread")
 class ExternalMtThrottled(DaemonTestCase):
@@ -453,6 +463,33 @@ class ExternalMtThrottled(DaemonTestCase):
             with self.subTest(login=login), d.connect(timeout=20) as c:
                 r = c.pap("alice", "pw")
                 self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."), r)
+
+    @unittest.skipUnless(LINUX, "wait_read() reads /proc/net/tcp")
+    def test_two_requests_at_the_throttle(self):
+        # both requests are live when the respawn throttles: one child end gives both a result
+        child = self.scratch_file("child.py", WAIT_CHILD)
+        go = os.path.join(os.path.dirname(child), "go")
+        reads = self.scratch_file("reads", "")
+        d = self.start_daemon(f"""
+	mavis module = external-mt {{
+		exec = "{sys.executable}" "{sys.executable}" "{child}" "{go}" "{reads}"
+	}}
+""" + BACKEND + PERMIT, check=False)
+        with d.connect(timeout=20) as c1, d.connect(timeout=20) as c2:
+            sessions = [c.session() for c in (c1, c2)]
+            for c, s, user in ((c1, sessions[0], "alice"), (c2, sessions[1], "bob")):
+                s.send(tacacs.Packet.authen_start(user=user, data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                  version=tacacs.VERSION_ONE))
+                wait_read(self, c)
+            # the module has both requests before the first child reads a byte
+            open(go, "w").close()
+            for s in sessions:
+                r = tacacs.AuthenReply(s.recv())
+                self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."), r)
+        with d.connect(timeout=20) as c:
+            self.assertEqual(c.pap("alice", "pw").status_name, "ERROR")
+        with open(reads) as f:
+            self.assertTrue(f.read(), "no child got past the wait and read a request byte")
 
     def test_throttled_after_answers_without_a_serial(self):
         # each answer restarts the child; the request is a backend error when the restarts throttle

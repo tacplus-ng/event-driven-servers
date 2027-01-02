@@ -902,6 +902,13 @@ expire FTP = 0</screen>
 	<literal>ldapmavis-mt</literal> (LDAP).</para>
         <para>Using <literal>external-mt</literal> primarily makes sense for blocking
 	backends, in particular if the latter would wait for interaction on a secondary channel, e.g. for a push notification validation.</para>
+        <para>The module finds the request of an answer by its serial (attribute <literal>SERIAL</literal>). A
+        script can set the serial. If another request with the same serial waits for its answer, the module
+        refuses the new request: it gets a backend error. When the session of a request ends, the module removes
+        the request at once. If the back-end did not get a byte of the request, the request does not go to the
+        back-end. The module ignores a later answer to it, unless a new request has the same serial by then.
+        <literal>tac_plus-ng</literal> does not remove a password change when its session ends: the request stays
+        until its answer, its timeout or the end of the back-end.</para>
         <screen xml:space="preserve">    mavis module = external-mt {
         # -s specifies the service, which defaults to "mavis"
         exec = /usr/local/sbin/pammavis-mt "pammavis-mt" "-s" "pamservicename"
@@ -919,7 +926,7 @@ expire FTP = 0</screen>
               is 1 second. The time starts when the module gets the request. If no answer comes in this time, the
               application gets the result <literal>MAVIS_TIMEOUT</literal> for the request, as from the
               <emphasis>remote</emphasis> module when no answer comes. The back-end continues to run, and the module
-              ignores an answer that comes after this time. If the back-end did not get a byte of the request in
+              ignores an answer that comes after this time (unless a new request has the same serial by then). If the back-end did not get a byte of the request in
               this time, the request does not go to the back-end. If the back-end waits for the user (for example,
               for the approval of a push notification), set a time that is longer than this wait.</para>
             </listitem>

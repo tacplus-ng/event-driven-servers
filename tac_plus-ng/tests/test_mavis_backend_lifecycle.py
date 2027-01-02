@@ -237,6 +237,51 @@ while True:
     mt_answer(av, int(code(av)) & 0xffffffff)
 """
 
+# external-mt: makes its stdin pipe 4096 bytes long, writes the bytes in it to <argv[1]>/level until the test created
+# <argv[1]>/go, then journals and answers ACK each request
+SLOW_READER_MT = START + JOURNAL + r"""
+import array, fcntl, termios
+fcntl.fcntl(0, 1031, 4096)   # F_SETPIPE_SZ
+while not os.path.exists(os.path.join(d, "go")):
+    n = array.array("i", [0])
+    fcntl.ioctl(0, termios.FIONREAD, n)
+    with open(os.path.join(d, "level.new"), "w") as f:
+        f.write(str(n[0]))
+    os.rename(os.path.join(d, "level.new"), os.path.join(d, "level"))
+    time.sleep(0.01)
+while True:
+    av = mt_request()
+    journal(av)
+    av[b"6"] = b"ACK"
+    mt_answer(av)
+"""
+
+# external-mt: the first child journals each request and ends when it got the request of carol; the next child
+# writes "<bytes in its stdin pipe> <pipe size>" to <argv[1]>/level until the test created <argv[1]>/go, then
+# journals and answers ACK each request
+ENDS_AT_CAROL_MT = START + JOURNAL + r"""
+import array, fcntl, termios
+if nth == 1:
+    while True:
+        av = mt_request()
+        journal(av)
+        if av.get(b"4") == b"carol":
+            os._exit(0)
+size = fcntl.fcntl(0, 1032)  # F_GETPIPE_SZ
+while not os.path.exists(os.path.join(d, "go")):
+    n = array.array("i", [0])
+    fcntl.ioctl(0, termios.FIONREAD, n)
+    with open(os.path.join(d, "level.new"), "w") as f:
+        f.write("%d %d" % (n[0], size))
+    os.rename(os.path.join(d, "level.new"), os.path.join(d, "level"))
+    time.sleep(0.01)
+while True:
+    av = mt_request()
+    journal(av)
+    av[b"6"] = b"ACK"
+    mt_answer(av)
+"""
+
 # a child of external-mt that ends at once: the module starts children until it throttles
 ENDS_AT_ONCE = r"""
 echo $$ >> "$1/ended"
@@ -277,6 +322,19 @@ class Lifecycle(DaemonTestCase):
 		{options}
 	}}
 """ + backend + PERMIT + body, **kw)
+
+    def wait_for_pipe(self):
+        """Wait until a request is in the pipe to the SLOW_READER_MT child."""
+        deadline = time.monotonic() + 10
+        level = ""
+        while level in ("", "0"):
+            self.assertLess(time.monotonic(), deadline, "no request in the pipe to the child")
+            time.sleep(0.02)
+            try:
+                with open(os.path.join(self.dir, "level")) as f:
+                    level = f.read()
+            except FileNotFoundError:
+                pass
 
     def pids(self):
         """The pids of the back-ends, in the order of their start."""
@@ -478,6 +536,26 @@ class CanceledRequest(Lifecycle):
             self.assertEqual(c.pap("bob", "pw").status_name, "PASS")
         self.assertEqual([u for _, u in self.journal()], ["alice", "bob"])
 
+    @unittest.skipUnless(HAS_MT and LINUX, "external-mt; F_SETPIPE_SZ and FIONREAD of a pipe")
+    def test_external_mt_unsent(self):
+        """external-mt: the request of alice waits in the output queue of the worker when its session ends. The pipe to
+        the child has one page, and the worker writes to it only when the page is free (poll(2) gives POLLOUT for a
+        free page): the request of bob is in that page."""
+        d = self.start("external-mt", SLOW_READER_MT, body=CONNECTION_LOG)
+        held = d.connect(timeout=10)
+        self.addCleanup(held.close)
+        s = pap_start(held, "bob", "pw")
+        self.wait_for_pipe()
+        c = d.connect()
+        pap_start(c, "alice", "pw")
+        self.end_connection(d, c)
+        open(os.path.join(self.dir, "go"), "w").close()
+        self.assertEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        # the child reads the requests in order: the request of a later login comes after the canceled one
+        with d.connect() as c:
+            self.assertEqual(c.pap("last", "pw").status_name, "PASS")
+        self.assertEqual([u for _, u in self.journal()], ["bob", "last"])
+
     @unittest.skipUnless(LINUX, "the TCP queues of the worker from /proc")
     def test_external_backlog(self):
         """The child of a canceled request ends while a request waits in the backlog: a new child takes it, also
@@ -516,6 +594,102 @@ class TimedOutChild(Lifecycle):
         # the next child can run already
         d.baseline.forget(self.pids()[0])
         self.wait_for_pids(2)
+
+
+class UnsentTimeout(Lifecycle):
+    """external-mt: a request that times out while it waits in the output queue goes to no child."""
+
+    @unittest.skipUnless(HAS_MT and LINUX, "external-mt; F_SETPIPE_SZ and FIONREAD of a pipe")
+    def test_external_mt(self):
+        d = self.start("external-mt", SLOW_READER_MT, options="timeout = 2")
+        held = d.connect(timeout=10)
+        self.addCleanup(held.close)
+        s = pap_start(held, "bob", "pw")
+        self.wait_for_pipe()
+        with d.connect(timeout=10) as c:
+            self.assertNotEqual(c.pap("alice", "pw").status_name, "PASS")
+        self.assertNotEqual(tacacs.AuthenReply(s.recv()).status_name, "PASS")
+        open(os.path.join(self.dir, "go"), "w").close()
+        with d.connect() as c:
+            self.assertEqual(c.pap("last", "pw").status_name, "PASS")
+        self.assertEqual([u for _, u in self.journal()], ["bob", "last"])
+
+
+def crc(data):
+    """crc32_update(0, data) of misc/crc32.c: CRC-32, polynomial 0x04c11db7, MSB first, no final XOR."""
+    c = 0
+    for b in data:
+        c ^= b << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04c11db7 if c & 0x80000000 else c << 1) & 0xffffffff
+    return c
+
+
+@unittest.skipUnless(HAS_MT and LINUX, "external-mt; FIONREAD of a pipe")
+class QueueAfterRestart(Lifecycle):
+    """external-mt: the child ends after it got the request of carol, and the module gives the request to the next
+    child. The request of a long login is ahead of it in the queue and fills the pipe to the next child. Then the
+    session of carol ends."""
+
+    LONG = "u" * 65000
+
+    def check(self, request, expected, timeout=None):
+        # child_died() queues the requests again in the order of the serial tree (CRC32 of the serial first)
+        carol = b"serial-carol"
+        long = next(s for s in (b"serial-long-%d" % i for i in range(1000)) if crc(s) < crc(carol))
+        options = (f'script in {{ if ($$USER == carol) {{ set $$SERIAL = "{carol.decode()}" }} '
+                   f'else {{ set $$SERIAL = "{long.decode()}" }} }}')
+        if timeout:
+            options += f"\n\t\ttimeout = {timeout}"
+        d = self.start("external-mt", ENDS_AT_CAROL_MT, body=CONNECTION_LOG, options=options)
+        held = d.connect(timeout=20)
+        self.addCleanup(held.close)
+        s = held.session()
+        self.assertEqual(s.start(user="", authen_type=tacacs.AUTHEN_TYPE_ASCII).status_name, "GETUSER")
+        self.assertEqual(s.cont(self.LONG).status_name, "GETPASS")
+        start = time.monotonic()
+        s.send(tacacs.Packet.authen_continue("p" * 65000))
+        self.journal(1, timeout=20)
+        c = d.connect()
+        request(c)
+        first = self.journal(2)[0][0]
+        d.baseline.forget(first)
+        # the pipe to the next child is full: the request of carol waits in the queue
+        deadline = time.monotonic() + 10
+        level, size = 0, 1
+        while level < size:
+            if timeout and time.monotonic() - start >= timeout:
+                self.skipTest("the long login timed out before the pipe was full (a slow host)")
+            self.assertLess(time.monotonic(), deadline, "the pipe to the next child is not full: %d" % level)
+            time.sleep(0.02)
+            try:
+                with open(os.path.join(self.dir, "level")) as f:
+                    level, size = map(int, f.read().split())
+            except (FileNotFoundError, ValueError):
+                pass
+            if size > 120000:
+                self.skipTest("the long login does not fill a pipe of %d bytes" % size)
+        self.end_connection(d, c)
+        if timeout:
+            if time.monotonic() - start >= timeout:
+                self.skipTest("the long login timed out before the session of carol ended (a slow host)")
+            # the long login times out while the pipe is full
+            time.sleep(timeout + 0.5)
+        open(os.path.join(self.dir, "go"), "w").close()
+        users = [u if len(u) < 100 else "long" for _, u in self.journal(len(expected), timeout=10)]
+        self.assertEqual(users, expected)
+        # no other request comes
+        time.sleep(0.3)
+        self.assertEqual(len(self.journal()), len(expected))
+
+    def test_canceled_login(self):
+        """The module removes the canceled login from the queue."""
+        self.check(lambda c: pap_start(c, "carol", "pw"), ["long", "carol", "long"])
+
+    def test_canceled_login_timeout(self):
+        """The long login times out while the pipe is full, after the session of carol ended: the module frees each
+        request once (AddressSanitizer)."""
+        self.check(lambda c: pap_start(c, "carol", "pw"), ["long", "carol", "long"], timeout=5)
 
 
 class RequestWithoutSerial(Lifecycle):

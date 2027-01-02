@@ -41,18 +41,15 @@ src:*/misc/io_sched.c
 # callback (tac_plus-ng/mavis.c mavis_callback()) as void (*)(void *);
 # fires on every answer of the external module.
 fun:answer_outgoing
-# mavis/libmavis_external-mt.c read_from_child() calls it the same way;
-# fires on every answer of the external-mt module.
-fun:read_from_child
+# mavis/libmavis_external-mt.c deliver() calls it the same way; fires on
+# every answer of the external-mt module.
+fun:deliver
 # mavis/libmavis_remote.c mavis_io() calls it the same way; fires on every
 # answer of the remote module.
 fun:mavis_io
 # mavis/libmavis_remote.c retransmit() calls it the same way with
 # MAVIS_TIMEOUT; fires on each request that times out in the remote module.
 fun:retransmit
-# mavis/libmavis_external-mt.c answer_query() calls it the same way; fires
-# on every answer of the external-mt module.
-fun:answer_query
 # misc/rb.h RB_delete() calls the free function a tree was made with, e.g.
 # tac_plus-ng/config.c free_user(tac_user *), as void (*)(const void *);
 # fires when an answer from MAVIS replaces a cached user.

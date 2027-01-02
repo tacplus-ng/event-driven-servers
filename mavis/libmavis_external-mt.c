@@ -90,13 +90,16 @@ struct context {
 
 static int fork_ctx(mavis_ctx *);
 
+// QUEUED: no child got a byte of the request; SENT: a child got a byte (also before a restart); READY: the result waits for deliver()
+enum phase { QUEUED = 0, SENT, READY };
+
 struct query {
     mavis_ctx *mcx;
     av_ctx *ac;
+    void *app_ctx;		// the key of by_app_ctx, also when q->ac is the answer
     char *serial;
     uint32_t serial_crc;
-    u_int canceled:1;
-    u_int answered:1;
+    enum phase phase;
     u_int once:1;		// a new child does not get the request again
     int result;
 };
@@ -112,9 +115,9 @@ static int compare_serial(const void *v1, const void *v2)
 
 static int compare_app_ctx(const void *v1, const void *v2)
 {
-    if (((struct query *) v1)->ac->app_ctx < ((struct query *) v2)->ac->app_ctx)
+    if (((struct query *) v1)->app_ctx < ((struct query *) v2)->app_ctx)
 	return -1;
-    if (((struct query *) v1)->ac->app_ctx > ((struct query *) v2)->ac->app_ctx)
+    if (((struct query *) v1)->app_ctx > ((struct query *) v2)->app_ctx)
 	return +1;
     return 0;
 }
@@ -251,6 +254,8 @@ static void free_iobufs(struct context *ctx)
     ctx->b_out_last = NULL;
 }
 
+static void query_free(struct query *);
+
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
@@ -259,8 +264,13 @@ static void mavis_drop_in(mavis_ctx *mcx)
     // no event loop reads the stderr pipes any more: log what is in them (an exec error) while argv[0] is set
     mavis_stderr_drain(&mcx->errpipes);
 
-    for (rb_node_t * rbn = RB_first(mcx->by_serial); rbn; rbn = RB_next(rbn))
-	io_sched_drop(mcx->io, RB_payload(rbn, struct query *));
+    // each query is in by_app_ctx until query_free(); no app_cb
+    for (rb_node_t * next, *rbn = RB_first(mcx->by_app_ctx); rbn; rbn = next) {
+	next = RB_next(rbn);
+	query_free(RB_payload(rbn, struct query *));
+    }
+    RB_tree_delete(mcx->by_serial);
+    RB_tree_delete(mcx->by_app_ctx);
 
     free(mcx->path);
 
@@ -297,19 +307,66 @@ static void mavis_drop_in(mavis_ctx *mcx)
 }
 
 static void write_to_child(struct context *, int);
-static void start_query(struct context *, av_ctx *);
+static void frame_add(struct context *, struct query *);
 static int mavis_send_in(mavis_ctx *, av_ctx **);
 
-static void answer_query(mavis_ctx *mcx, struct query *q)
+// removes each frame of q of which no byte went to the child; a partly written frame stays and finishes without q
+static int frame_drop_unwritten(struct context *ctx, struct query *q)
 {
-    io_sched_drop(mcx->io, q);
-    q->answered = 1;
-    if (mcx->io_context_parent)
-	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
-    else {			// mavistest: no event loop, mavis_send_in() takes the answer
-	RB_search_and_delete(mcx->by_serial, q);
-	RB_search_and_delete(mcx->by_app_ctx, q);
+    int n = 0;
+    if (!ctx || ctx->fd_out < 0)
+	return 0;
+    struct iobuf **o = &ctx->b_out, *prev = NULL;
+    while (*o) {
+	struct iobuf *f = *o;
+	if (!f->off && f->serial_crc == q->serial_crc && !strcmp(f->serial, q->serial)) {
+	    *o = f->next;
+	    if (ctx->b_out_last == f)
+		ctx->b_out_last = prev;
+	    free_iobuf(f);
+	    n++;
+	} else {
+	    prev = f;
+	    o = &f->next;
+	}
     }
+    if (n && !ctx->b_out)
+	io_clr_o(ctx->mcx->io, ctx->fd_out);
+    return n;
+}
+
+// the only caller of app_cb, from the scheduler: the app can end the query in app_cb
+static void deliver(struct query *q, int cur __attribute__((unused)))
+{
+    io_sched_drop(q->mcx->io, q);
+    ((void (*)(void *)) q->ac->app_cb) (q->app_ctx);
+}
+
+// fixes the result; the app gets it from deliver() (mavistest: from mavis_send_in())
+static void finish(struct query *q, int result)
+{
+    mavis_ctx *mcx = q->mcx;
+    frame_drop_unwritten(mcx->ctx, q);
+    io_sched_drop(mcx->io, q);
+    RB_search_and_delete(mcx->by_serial, q);
+    q->result = result;
+    q->phase = READY;
+    if (mcx->io_context_parent)
+	io_sched_add(mcx->io, q, (void *) deliver, 0, 0);
+}
+
+// the only free of a query; a READY query has no frame and is not in by_serial
+static void query_free(struct query *q)
+{
+    mavis_ctx *mcx = q->mcx;
+    if (q->phase != READY) {
+	frame_drop_unwritten(mcx->ctx, q);
+	RB_search_and_delete(mcx->by_serial, q);
+    }
+    io_sched_drop(mcx->io, q);
+    RB_search_and_delete(mcx->by_app_ctx, q);
+    av_free(q->ac);
+    free(q);
 }
 
 static void child_died(struct context *ctx, int cur __attribute__((unused)))
@@ -345,26 +402,16 @@ static void child_died(struct context *ctx, int cur __attribute__((unused)))
 	free_iobufs(ctx);
 	int up = !fork_ctx(ctx->mcx);
 
-	if (!RB_empty(ctx->mcx->by_serial)) {
-	    for (rb_node_t * rbn = RB_first(ctx->mcx->by_serial); rbn;) {
-		struct query *q = RB_payload(rbn, struct query *);
-		rb_node_t *next = RB_next(rbn);
-		if (q->canceled) {
-		    // rbn is a by_serial node; a canceled query is no longer in
-		    // by_app_ctx (mavis_cancel_in() took it out).
-		    RB_delete(ctx->mcx->by_serial, rbn);
-		    io_sched_drop(ctx->mcx->io, q);
-		    av_free(q->ac);
-		    free(q);
-		} else if (up && !q->once)
-		    start_query(ctx, q->ac);
-		else {
-		    // no child to answer it (respawn throttled), or a request that goes to no new child: a backend error
-		    av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
-		    q->result = MAVIS_FINAL;
-		    answer_query(ctx->mcx, q);
-		}
-		rbn = next;
+	// finish() removes only q from by_serial, and no app_cb runs here: next stays valid
+	for (rb_node_t * next, *rbn = RB_first(ctx->mcx->by_serial); rbn; rbn = next) {
+	    struct query *q = RB_payload(rbn, struct query *);
+	    next = RB_next(rbn);
+	    if (up && !q->once)
+		frame_add(ctx, q);
+	    else {
+		// no child to answer it (respawn throttled), or a request that goes to no new child: a backend error
+		av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+		finish(q, MAVIS_FINAL);
 	    }
 	}
 
@@ -427,16 +474,6 @@ static void read_from_child(struct context *ctx, int cur)
 	goto bye;
     }
     struct query *q = RB_payload(rbn, struct query *);
-    if (q->canceled) {
-	// Its session is gone and mavis_cancel_in() already unhooked it from
-	// by_app_ctx; the reply has nobody to go to.
-	RB_delete(ctx->mcx->by_serial, rbn);
-	io_sched_drop(ctx->mcx->io, q);
-	av_free(ac_in);
-	av_free(q->ac);
-	free(q);
-	goto bye;
-    }
     int result = (int) ntohl(ctx->hdr.result);
     int bad_code = !bad && !mavis_ext_result_valid(result);
     int invalid = !bad && (bad_code || (ctx->mcx->io_context_parent && !mavis_av_valid(ac_in)));
@@ -456,25 +493,20 @@ static void read_from_child(struct context *ctx, int cur)
     }
     ac_in->app_ctx = q->ac->app_ctx;
     ac_in->app_cb = q->ac->app_cb;
+    // q->serial points into q->ac: out of by_serial first
+    RB_delete(ctx->mcx->by_serial, rbn);
     av_free(q->ac);
     q->ac = ac_in;
     q->serial = q_tmp.serial;
-    q->result = (bad || invalid) ? MAVIS_FINAL : result;
+    result = (bad || invalid) ? MAVIS_FINAL : result;
 
-    if (q->result == MAVIS_FINAL) {
+    if (result == MAVIS_FINAL) {
 	char *r = av_get(ac_in, AV_A_RESULT);
 	if (r && (!strcmp(r, AV_V_RESULT_OK) || !strcmp(r, AV_V_RESULT_FAIL)))
 	    av_set(ac_in, AV_A_IDENTITY_SOURCE, ctx->mcx->identity_source_name);
     }
 
-    answer_query(ctx->mcx, q);
-
-#if 0				// mavis_recv_in will do this
-    RB_search_and_delete(ctx->mcx->by_serial, q);
-    RB_search_and_delete(ctx->mcx->by_app_ctx, q);
-    av_free(q->ac);
-    free(q);
-#endif
+    finish(q, result);
 
   bye:
     ctx->hdr_len = 0;
@@ -513,14 +545,22 @@ static void write_to_child(struct context *ctx, int cur)
 	len = Write(ctx->fd_out, ctx->b_out->buf + ctx->b_out->off, ctx->b_out->len - ctx->b_out->off);
 
     if (len > 0) {
+	if (!ctx->b_out->off) {
+	    // the first byte makes the query SENT; without a query (it ended), the bytes go on to keep the stream whole
+	    struct query q_tmp = {.serial = ctx->b_out->serial,.serial_crc = ctx->b_out->serial_crc };
+	    struct query *q = RB_lookup(ctx->mcx->by_serial, &q_tmp);
+	    if (q)
+		q->phase = SENT;
+	}
 	ctx->b_out->off += len;
 	if (ctx->b_out->len == ctx->b_out->off) {
 	    struct iobuf *next = ctx->b_out->next;
 	    free_iobuf(ctx->b_out);
 	    ctx->b_out = next;
-	    if (!ctx->b_out)
+	    if (!ctx->b_out) {
+		ctx->b_out_last = NULL;
 		io_clr_o(ctx->mcx->io, ctx->fd_out);
-	    io_set_i(ctx->mcx->io, ctx->fd_in);
+	    }
 	}
 	DebugOut(DEBUG_PROC);
 	return;
@@ -644,11 +684,14 @@ static int fork_ctx(mavis_ctx *mcx)
     return 0;
 }
 
-static void start_query(struct context *ctx, av_ctx *ac)
+static void frame_add(struct context *ctx, struct query *q)
 {
+    av_ctx *ac = q->ac;
     size_t len = av_array_to_char_len(ac);
     struct iobuf *o = calloc(1, sizeof(struct iobuf));
     o->buf = calloc(1, len + sizeof(struct mavis_ext_hdr_v1));
+    o->serial = Xstrdup(q->serial);
+    o->serial_crc = q->serial_crc;
 
     Debug((DEBUG_PROC, "starting query (%s)\n", av_get(ac, AV_A_SERIAL)));
 
@@ -657,8 +700,6 @@ static void start_query(struct context *ctx, av_ctx *ac)
     hdr->magic = htonl(MAVIS_EXT_MAGIC_V1);
     hdr->body_len = htonl((uint32_t) o->len);
     o->len += sizeof(struct mavis_ext_hdr_v1);
-    o->serial = Xstrdup(av_get(ac, AV_A_SERIAL));
-    o->serial_crc = crc32_update(INITCRC32, (u_char *) o->serial, strlen(o->serial));
     if (ctx->b_out) {
 	ctx->b_out_last->next = o;
 	ctx->b_out_last = o;
@@ -669,54 +710,32 @@ static void start_query(struct context *ctx, av_ctx *ac)
     }
 }
 
-// removes each frame of q of which no byte went to the child; a partly written frame stays and finishes without q
-static int frame_drop_unwritten(struct context *ctx, struct query *q)
-{
-    int n = 0;
-    if (!ctx || ctx->fd_out < 0)
-	return 0;
-    struct iobuf **o = &ctx->b_out, *prev = NULL;
-    while (*o) {
-	struct iobuf *f = *o;
-	if (!f->off && f->serial_crc == q->serial_crc && !strcmp(f->serial, q->serial)) {
-	    *o = f->next;
-	    if (ctx->b_out_last == f)
-		ctx->b_out_last = prev;
-	    free_iobuf(f);
-	    n++;
-	} else {
-	    prev = f;
-	    o = &f->next;
-	}
-    }
-    if (n && !ctx->b_out)
-	io_clr_o(ctx->mcx->io, ctx->fd_out);
-    return n;
-}
-
 // the back-end did not answer in time: the request gets MAVIS_TIMEOUT, no child gets an unwritten copy, read_from_child() drops a late answer
 static void query_timeout(struct query *q, int cur __attribute__((unused)))
 {
     mavis_ctx *mcx = q->mcx;
-    io_sched_drop(mcx->io, q);
-    frame_drop_unwritten(mcx->ctx, q);
-    RB_search_and_delete(mcx->by_serial, q);
-    if (q->canceled) {
-	av_free(q->ac);
-	free(q);
-	return;
-    }
     logmsg("%s: no answer in %d seconds for serial %s", mcx->argv[0], mcx->timeout, q->serial);
     av_set(q->ac, AV_A_RESULT, AV_V_RESULT_ERROR);
     av_set(q->ac, AV_A_COMMENT, "timed out");
-    q->result = MAVIS_TIMEOUT;
-    answer_query(mcx, q);
+    finish(q, MAVIS_TIMEOUT);
 }
 
 #define HAVE_mavis_send_in
 static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 {
     int res = MAVIS_DEFERRED;
+    struct query key = {.serial = av_get(*ac, AV_A_SERIAL),.app_ctx = (*ac)->app_ctx };
+    // a query is found by its serial and by its app_ctx: a second live query with the same key is refused, nothing is kept
+    if (!key.serial) {
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	return MAVIS_FINAL;
+    }
+    key.serial_crc = crc32_update(INITCRC32, (u_char *) key.serial, strlen(key.serial));
+    if (RB_lookup(mcx->by_serial, &key) || RB_lookup(mcx->by_app_ctx, &key)) {
+	logmsg("%s: request refused: serial %s or its application context is in use", mcx->argv[0], key.serial);
+	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
+	return MAVIS_FINAL;
+    }
     // no child since a throttled respawn: start one, or the request is a backend error
     if (!mcx->ctx || mcx->ctx->fd_out < 0) {
 	if (fork_ctx(mcx) < 0) {
@@ -724,96 +743,74 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	    return MAVIS_FINAL;
 	}
     }
-    struct query *q = calloc(1, sizeof(struct query));
-    q->serial = av_get(*ac, AV_A_SERIAL);
-    if (!q->serial) {
-	free(q);
-	av_set(*ac, AV_A_RESULT, AV_V_RESULT_ERROR);
-	return MAVIS_FINAL;
-    }
-    q->serial_crc = crc32_update(INITCRC32, (u_char *) q->serial, strlen(q->serial));
+    struct query *q = Xcalloc(1, sizeof(struct query));
+    *q = key;
     q->ac = *ac;
     q->mcx = mcx;
+    q->phase = QUEUED;
 
     RB_insert(mcx->by_serial, q);
     RB_insert(mcx->by_app_ctx, q);
     io_sched_add(mcx->io, q, (void *) query_timeout, mcx->timeout, 0);
-    start_query(mcx->ctx, *ac);
+    frame_add(mcx->ctx, q);
     *ac = NULL;
 
     if (!mcx->io_context_parent) {	// mavistest: no event loop and no callback
-	while (!q->answered) {
-	    int ms = io_sched_exec(mcx->io);	// query_timeout() can answer the request
-	    if (!q->answered)
+	while (q->phase != READY) {
+	    int ms = io_sched_exec(mcx->io);	// query_timeout() can end the request
+	    if (q->phase != READY)
 		io_poll(mcx->io, ms);
 	}
 	*ac = q->ac;
 	res = q->result;
-	free(q);
+	q->ac = NULL;
+	query_free(q);
     }
     return res;
 }
 
 int Mavis_unqueue(mavis_ctx *mcx, void *app_ctx)
 {
-    struct query q = {.ac = av_new(NULL, app_ctx) };
-    rb_node_t *rbn = RB_search(mcx->by_app_ctx, &q);
-    if (rbn)
-	RB_payload(rbn, struct query *)->once = 1;
-    av_free(q.ac);
+    struct query key = {.app_ctx = app_ctx };
+    struct query *q = RB_lookup(mcx->by_app_ctx, &key);
+    if (q)
+	q->once = 1;
     return MAVIS_DOWN;
 }
 
 #define HAVE_mavis_cancel_in
 static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 {
-    struct query q;
-    rb_node_t *rbn;
-    int res = MAVIS_DOWN;
-
-    q.ac = av_new(NULL, app_ctx);
-    if ((rbn = RB_search(mcx->by_app_ctx, &q))) {
-	// The caller frees app_ctx right after this, and the next session may be
-	// allocated at the same address. Left in by_app_ctx, this query would
-	// answer that session (mavis_recv_in() searches by address), and the new
-	// session's own query could not even be inserted. Keep it in by_serial
-	// only, so its reply is recognised and dropped by read_from_child().
-	RB_payload(rbn, struct query *)->canceled = 1;
-	RB_delete(mcx->by_app_ctx, rbn);
-	res = MAVIS_FINAL;
-    }
-    av_free(q.ac);
-    return res;
+    struct query key = {.app_ctx = app_ctx };
+    struct query *q = RB_lookup(mcx->by_app_ctx, &key);
+    if (!q)
+	return MAVIS_DOWN;
+    // the caller frees app_ctx right after this: the query ends now, in each phase, and a late answer has no request
+    query_free(q);
+    return MAVIS_FINAL;
 }
 
 #define HAVE_mavis_recv_in
 #define MAVIS_ANSWERS_LATER	// mavis_glue.c: the answer comes through mavis_recv_in()
 static int mavis_recv_in(mavis_ctx *mcx, av_ctx **ac, void *app_ctx)
 {
-    struct query q;
-    rb_node_t *ra;
+    struct query key = {.app_ctx = app_ctx };
     int res = MAVIS_DOWN;
 
     DebugIn(DEBUG_MAVIS);
 
-    q.ac = av_new(NULL, app_ctx);
-    ra = RB_search(mcx->by_app_ctx, &q);
-    av_free(q.ac);
-
-    if (ra) {
-	struct query *qp = RB_payload(ra, struct query *);
-	rb_node_t *rs = RB_search(mcx->by_serial, qp);
-	res = qp->result;
-	mcx->last_result = res;
-	*ac = qp->ac;
+    struct query *q = RB_lookup(mcx->by_app_ctx, &key);
+    if (q && q->phase != READY)
+	res = MAVIS_IGNORE;	// only deliver() calls app_cb, so the app cannot get here
+    else if (q) {
+	mcx->last_result = q->result;
+	*ac = q->ac;
+	q->ac = NULL;
+	query_free(q);
 	av_set(*ac, AV_A_CURRENT_MODULE, mcx->identifier);
-	RB_delete(mcx->by_app_ctx, ra);
-	if (rs)
-	    RB_delete(mcx->by_serial, rs);
 	res = mavis_send_answer(mcx, ac);
 	if (res == MAVIS_FINAL)
 	    res = MAVIS_FINAL_DEFERRED;
-	free(qp);
     }
 
     DebugOut(DEBUG_MAVIS);
