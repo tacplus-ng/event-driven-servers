@@ -274,6 +274,8 @@ PID_NAMESPACE = "TACTEST_PID_NAMESPACE"
 
 def skip_without_namespace(test, unshare=UNSHARE):
     """test skips where the namespaces of unshare cannot be made."""
+    if not shutil.which(unshare[0]):
+        test.skipTest("no %s" % unshare[0])
     probe = subprocess.run(unshare + ["true"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            stdin=subprocess.DEVNULL, timeout=30, check=False)
     if probe.returncode:
@@ -354,6 +356,13 @@ def syslog_outside(test):
     if os.environ.get(SYSLOG):
         return False
     skip_without_namespace(test)
+    fd, path = syslog_socket(test)
+    run_in_namespace(test, test.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
+    return True
+
+
+def syslog_socket(test):
+    """A socket for /dev/log in a namespace, open until the end of test: (its descriptor, its path)."""
     # /tmp: the path of an AF_UNIX socket has at most 107 bytes
     tmp = tempfile.mkdtemp(prefix="tactest-syslog-", dir="/tmp")
     test.addCleanup(shutil.rmtree, tmp)
@@ -362,11 +371,8 @@ def syslog_outside(test):
         log.bind(path)
         # not 0, 1 or 2: the namespace command sets those again
         fd = fcntl.fcntl(log.fileno(), fcntl.F_DUPFD, 3)
-        try:
-            run_in_namespace(test, test.id(), {SYSLOG: str(fd)}, (path, "/dev/log"), (fd,))
-        finally:
-            os.close(fd)
-    return True
+    test.addCleanup(os.close, fd)
+    return fd, path
 
 
 def concurrently(fn, items):
@@ -564,6 +570,12 @@ class DaemonTestCase(unittest.TestCase):
                 shutil.rmtree(self._files, ignore_errors=True)
         return result
 
+    def files_dir(self):
+        """The directory of scratch_file(): removed after the daemons stopped, kept when the test fails."""
+        if self._files is None:
+            self._files = daemon.scratch_dir(self.id().split(".")[-1] + "-files")
+        return self._files
+
     def scratch_file(self, name, text, mode=None):
         """Write a file for the configuration of a daemon of this test; it is removed after the daemons stopped.
 
@@ -571,9 +583,7 @@ class DaemonTestCase(unittest.TestCase):
         A new file with its mode replaces the old one, so a reader of the old file never sees it truncated,
         half written or without its mode.
         """
-        if self._files is None:
-            self._files = daemon.scratch_dir(self.id().split(".")[-1] + "-files")
-        path = os.path.join(self._files, name)
+        path = os.path.join(self.files_dir(), name)
         with open(path + ".new", "w") as f:
             f.write(text)
         if mode is not None:
@@ -597,23 +607,27 @@ class DaemonTestCase(unittest.TestCase):
         self.baseline = detect.Baseline(self.daemon, since=type(self)._last)
         type(self)._last = self.baseline
 
-    def start_daemon(self, body="", check=True, sockets=True, **kw):
+    def start_daemon(self, body="", check=True, sockets=True, cwd=None, path=None, executable=None, relative_config=False, cfg=None,
+                     config_url=False, **kw):
         """Start a daemon for this test only; stopped and checked when the test ends.
 
         check=False skips the crash detectors (a test that breaks the
         daemon on purpose); leftover processes still fail the test.
         sockets=False skips only the TCP socket count (workers that are not dumpable).
-        Keyword arguments go to Daemon.
+        cwd, path, executable, relative_config and config_url go to Daemon.start(), the other keyword arguments to Daemon.
+        cfg: the path of the configuration file, if not in the directory of the daemon.
         """
         kw.setdefault("name", self.id().split(".")[-1])
         kw.setdefault("program", self.PROGRAM)
         kw.setdefault("template", self.TEMPLATE)
         d = Daemon(body, **kw)
+        if cfg:
+            d.cfg = cfg
         d.baseline = None
         self._scratch.append(d)
         self.addCleanup(self._finish_daemon, d, check)
         start = detect.Position(d)
-        d.start()
+        d.start(cwd=cwd, path=path, executable=executable, relative_config=relative_config, config_url=config_url)
         if check:
             d.baseline = detect.Baseline(d, since=start, sockets=sockets)
         return d

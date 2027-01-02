@@ -3030,6 +3030,16 @@ class NamespaceRunner(unittest.TestCase):
         tactest.skip_without_namespace(self)
         self.run_script("CacheDirectory.test_refusal_is_logged")
 
+    def test_no_unshare_skips(self):
+        """A host without unshare(1): the test skips, also through run_in_namespace()."""
+        empty = tempfile.mkdtemp(prefix="tactest-path-")
+        self.addCleanup(os.rmdir, empty)
+        with mock.patch.dict(os.environ, PATH=empty):
+            with self.assertRaisesRegex(unittest.SkipTest, "^no unshare$"):
+                tactest.skip_without_namespace(self)
+            with self.assertRaisesRegex(unittest.SkipTest, "^no unshare$"):
+                tactest.run_in_namespace(self, self.id(), {}, None, unshare=tactest.UNSHARE_PID)
+
 
     @unittest.skipUnless(LINUX and shutil.which("unshare"), "a user and mount namespace (Linux, unshare)")
     def test_bind_mount_and_hidden_directory(self):

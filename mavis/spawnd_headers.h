@@ -62,6 +62,7 @@ struct track_data {
 struct spawnd_data {
     char *child_id;
     char *child_config;
+    int child_config_spawn;	/* child_config from "spawn { config = ... }" */
     char *child_path;
     uid_t uid;
     gid_t gid;

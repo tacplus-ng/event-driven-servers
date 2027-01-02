@@ -605,6 +605,7 @@ struct mavis_cond *mavis_cond_new(struct sym *, mem_t *, enum token);
 struct mavis_cond *mavis_cond_add(struct mavis_cond *a, mem_t *, struct mavis_cond *);
 struct mavis_action *mavis_action_new(struct sym *sym, mem_t *);
 
+int cfg_is_file(char *);
 int cfg_open_and_read(char *, char **, int *);
 int cfg_close(char *, char *, int);
 

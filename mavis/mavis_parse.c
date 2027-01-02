@@ -1084,10 +1084,19 @@ static int mmap_open_and_read(char *url, char **buf, int *buflen)
     return 0;
 }
 
-int cfg_open_and_read(char *url, char **buf, int *buflen)
+int cfg_is_file(char *url __attribute__((unused)))
 {
 #ifdef WITH_CURL
     if (strstr(url, "://"))
+	return 0;
+#endif
+    return 1;
+}
+
+int cfg_open_and_read(char *url, char **buf, int *buflen)
+{
+#ifdef WITH_CURL
+    if (!cfg_is_file(url))
 	return curl_open_and_read(url, buf, buflen) ? -1 : 0;
 #endif
     return mmap_open_and_read(url, buf, buflen);
@@ -1096,7 +1105,7 @@ int cfg_open_and_read(char *url, char **buf, int *buflen)
 int cfg_close(char *url __attribute__((unused)), char *buf, int buflen)
 {
 #ifdef WITH_CURL
-    if (strstr(url, "://")) {
+    if (!cfg_is_file(url)) {
 	free(buf);
 	return 0;
     }

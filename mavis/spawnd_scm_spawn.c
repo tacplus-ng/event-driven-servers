@@ -78,6 +78,67 @@ void spawnd_cleanup_internal(struct spawnd_context *ctx, int fd __attribute__((u
     spawnd_cleanup(ctx, 1);
 }
 
+// a relative path of spawnd, made absolute for a worker in another directory; NULL if cwd is unknown
+// leading "." and ".." fold into the physical cwd: the same file, without search permission where ".." leaves
+static char *in_dir(char *cwd, char *path)
+{
+    if (!cwd)
+	return NULL;
+    size_t cwd_len = strlen(cwd);
+    for (;;) {
+	if (path[0] == '.' && path[1] == '/')
+	    path += 1;
+	else if (path[0] == '.' && path[1] == '.' && path[2] == '/') {
+	    while (cwd_len > 1 && cwd[cwd_len - 1] != '/')
+		cwd_len--;
+	    if (cwd_len > 1)
+		cwd_len--;
+	    path += 2;
+	} else
+	    break;
+	while (*path == '/')
+	    path++;
+    }
+    size_t len = cwd_len + strlen(path) + 2;
+    char *p = Xcalloc(1, len);
+    snprintf(p, len, "%.*s%s%s", (int) cwd_len, cwd, cwd_len > 1 ? "/" : "", path);
+    return p;
+}
+
+// path names the file of st from the current directory (device and inode)
+static int same_file(char *path, struct stat *st)
+{
+    struct stat now;
+    return st && !stat(path, &now) && st->st_dev == now.st_dev && st->st_ino == now.st_ino;
+}
+
+// in the worker: the worker never resolves a relative path of spawnd inside another directory
+// known: the file that path named before the id change, if stat() worked then
+static char *needed(char *abs_form, char *path, int program, struct stat *known)
+{
+    struct stat st;
+    int code;
+    if (!abs_form) {
+	logmsg("FATAL: spawnd can't get its current directory: no absolute path for %s", path);
+	code = EX_OSERR;
+    } else if (stat(abs_form, &st)) {
+	int e = errno;
+	char *reason = e == EACCES ? "a directory on its path is not searchable: " : e == ENOENT ? "the file is not there: " : "";
+	logmsg("Can't %s %s as %lu:%lu: %s%s", program ? "run" : "read", abs_form, (u_long) geteuid(), (u_long) getegid(), reason,
+	       strerror(e));
+	// spawnd ends when no worker has read the configuration yet
+	code = EX_CONFIG;
+    } else if (known && (st.st_dev != known->st_dev || st.st_ino != known->st_ino)) {
+	logmsg("Can't %s %s as %lu:%lu: the path names another file now", program ? "run" : "read", abs_form, (u_long) geteuid(),
+	       (u_long) getegid());
+	code = EX_CONFIG;
+    } else
+	return abs_form;
+    if (program && !strchr(path, '/'))
+	logmsg("Try calling %s with its absolute path, and this " "problem will go away.", path);
+    _exit(code);
+}
+
 int spawnd_spawn_child(pid_t * pidp)
 {
     int socks[2];
@@ -86,10 +147,26 @@ int spawnd_spawn_child(pid_t * pidp)
     int bufsize = spawnd_data.scm_bufsize;
     int one = 1;
     char *argv[10];
-    int i = 0;
+    int i = 0, config_i;
     char *deb = alloca(20);
 
     memset(&argv, 0, sizeof(argv));
+
+    // the relative paths of spawnd, for a worker with other ids or another directory; absolute paths need no look at a directory
+    // not "spawn { config = ... }" (relative to the working directory), and not for -v (no configuration read)
+    int our_config = !spawnd_data.child_config_spawn && !common_data.version_only && spawnd_data.child_config
+	&& cfg_is_file(spawnd_data.child_config);
+    int path_rel = !common_data.parse_only && spawnd_data.child_path[0] != '/';
+    int config_rel = !common_data.parse_only && our_config && spawnd_data.child_config[0] != '/';
+    char *abs_path = NULL, *abs_config = NULL;
+    if (path_rel || config_rel) {
+	char buf[PATH_MAX];
+	char *cwd = getcwd(buf, sizeof(buf)) && buf[0] == '/' ? buf : NULL;
+	if (path_rel)
+	    abs_path = in_dir(cwd, spawnd_data.child_path);
+	if (config_rel)
+	    abs_config = in_dir(cwd, spawnd_data.child_config);
+    }
 
     argv[i++] = spawnd_data.child_path;
     if (common_data.version_only)
@@ -103,6 +180,7 @@ int spawnd_spawn_child(pid_t * pidp)
     }
     if (common_data.debugstderr)
 	argv[i++] = "-D";
+    config_i = i;
     argv[i++] = spawnd_data.child_config;
     argv[i++] = spawnd_data.child_id;
     argv[i++] = NULL;
@@ -131,6 +209,10 @@ int spawnd_spawn_child(pid_t * pidp)
 	if (common_data.parse_only)
 	    execv(spawnd_data.child_path, argv);
 	else {
+	    // the files that spawnd names, with its ids: the worker can lack search permission in the directory of spawnd
+	    struct stat path_st, config_st;
+	    int path_known = path_rel && !stat(spawnd_data.child_path, &path_st);
+	    int config_known = config_rel && !stat(spawnd_data.child_config, &config_st);
 	    int ids = io_child_set_ids(spawnd_data.uid, spawnd_data.gid);
 	    if (ids < 0) {
 		logerr("Can't set the user and group ids to %lu:%lu", (u_long) spawnd_data.uid, (u_long) spawnd_data.gid);
@@ -143,11 +225,16 @@ int spawnd_spawn_child(pid_t * pidp)
 
 	    if (spawnd_data.cwd && chdir(spawnd_data.cwd))
 		logerr("Can't chdir to %s", spawnd_data.cwd);
+	    // a relative path stays as given if it names the same file here, with the ids of the worker
+	    if (path_rel && !same_file(spawnd_data.child_path, path_known ? &path_st : NULL))
+		argv[0] = needed(abs_path, spawnd_data.child_path, 1, path_known ? &path_st : NULL);
+	    if (config_rel && !same_file(spawnd_data.child_config, config_known ? &config_st : NULL))
+		argv[config_i] = needed(abs_config, spawnd_data.child_config, 0, config_known ? &config_st : NULL);
 
-	    execv(spawnd_data.child_path, argv);
+	    execv(argv[0], argv);
 	}
 
-	logerr("execl (%s, ...) (%s:%d)", spawnd_data.child_path, __FILE__, __LINE__);
+	logerr("execl (%s, ...) (%s:%d)", argv[0], __FILE__, __LINE__);
 	if (!strchr(spawnd_data.child_path, '/'))
 	    logmsg("Try calling %s with its absolute path, and this " "problem will go away.", spawnd_data.child_path);
 	exit(EX_OSERR);
@@ -155,6 +242,8 @@ int spawnd_spawn_child(pid_t * pidp)
 	logerr("fork (%s:%d)", __FILE__, __LINE__);
 	exit(EX_OSERR);
     default:
+	free(abs_path);
+	free(abs_config);
 	close(socks[1]);
 	flags = fcntl(socks[0], F_GETFD, 0) | FD_CLOEXEC;
 	fcntl(socks[0], F_SETFD, flags);

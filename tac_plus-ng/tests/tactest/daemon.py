@@ -39,6 +39,7 @@ import fcntl
 import functools
 import glob
 import os
+import pathlib
 import re
 import resource
 import select
@@ -280,7 +281,7 @@ def scratch_dir(name):
                           % path)
     if base:
         os.makedirs(base, exist_ok=True)
-    return tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None)
+    return os.path.abspath(tempfile.mkdtemp(prefix="tactest-%s-" % name, dir=base or None))     # Daemon.start(cwd=)
 
 
 # --- ports -------------------------------------------------------------------
@@ -473,7 +474,8 @@ def single_process_in(text):
     return value in ("yes", "permit", "true")
 
 
-def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), preexec_fn=None):
+def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), preexec_fn=None, program_path=None,
+               env=None):
     """program -P path: (exit code, output); a negative code is the signal that killed the parser.
 
     Since #264 "-P" turns a parser killed by signal n into exit code 128 + n
@@ -481,9 +483,10 @@ def parse_only(path, cwd=None, timeout=30, program="tac_plus-ng", options=(), pr
     exit code 0; map it back to the -n this returns for a signal.
     options go before "-P", e.g. ("-d", "1", "-D") for the messages of ssl_init().
     preexec_fn runs in the child before the exec, e.g. to set a resource limit.
+    program_path: the program path, also argv[0]; the default is binary(program). env: more environment variables.
     """
-    code, out = run_marked([binary(program)] + list(options) + ["-P", path], timeout, sanitizer_env(),
-                           stderr=subprocess.STDOUT, cwd=cwd, preexec_fn=preexec_fn)
+    code, out = run_marked([program_path or binary(program)] + list(options) + ["-P", path], timeout,
+                           {**sanitizer_env(), **(env or {})}, stderr=subprocess.STDOUT, cwd=cwd, preexec_fn=preexec_fn)
     out = out.decode("utf-8", "replace")
     if code >= 128:
         return 128 - code, out
@@ -1301,11 +1304,16 @@ class Daemon:
     def pid(self):
         return self.proc.pid
 
-    def start(self, may_exit=False):
+    def start(self, may_exit=False, cwd=None, path=None, executable=None, relative_config=False, config_url=False):
         """Start the master and wait until it accepts connections.
 
         An exit before that is a failure, unless may_exit: then start()
         returns, and the test checks exit_code.
+
+        cwd: the start directory of spawnd. path: the program path, also argv[0];
+        a relative path is relative to cwd, as in "cd cwd; path ...". The default is binary(program).
+        executable: the file to run, when argv[0] is not that path.
+        relative_config: the configuration path relative to cwd. config_url: the configuration as a file:// URL.
         """
         self.port = free_port(self.address)
         if self.udp:
@@ -1315,7 +1323,7 @@ class Daemon:
             self.ports[name] = (free_udp_port if udp else free_port)(self.address)
         self.write_config()
         stderr = open(self.stderr_path, "ab")
-        argv = [binary(self.program)]
+        argv = [path or binary(self.program)]
         debug = self.debug or os.environ.get("TACTEST_DEBUG")
         if debug:
             argv += ["-d", str(debug), "-D"]
@@ -1326,8 +1334,10 @@ class Daemon:
             fds += (self.inherit.fileno(),)
             env["SPAWND_LISTEN_FDS"] = str(self.inherit.fileno())
         self.stopped = False
-        self.proc = subprocess.Popen(argv + ["-f", self.cfg], stderr=stderr, stdout=stderr,
-                                     stdin=self.stdin, pass_fds=fds, env=env,
+        cfg = (os.path.relpath(self.cfg, cwd) if relative_config
+               else pathlib.Path(self.cfg).as_uri() if config_url else self.cfg)
+        self.proc = subprocess.Popen(argv + ["-f", cfg], stderr=stderr, stdout=stderr,
+                                     stdin=self.stdin, pass_fds=fds, env=env, cwd=cwd, executable=executable,
                                      preexec_fn=self.preexec_fn)
         stderr.close()
         self.exit_code = self._wait_ready()
@@ -1533,7 +1543,7 @@ class Daemon:
         if not LINUX or self.proc is None:
             return {}
         # the process name, not /proc/<pid>/exe: a process that is not dumpable gives no access to its exe link
-        name = os.path.basename(binary(self.program))[:15]     # spawnd execs this path, a link too
+        name = os.path.basename(self.proc.args[0])[:15]     # spawnd execs this path, a link too
         return {pid: st[2] for pid, st in children(self.pid).items() if st[0] not in ("Z", "X") and proc_name(pid) == name}
 
     def users(self, pid=None):

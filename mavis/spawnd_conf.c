@@ -598,6 +598,7 @@ void spawnd_parse_decls(struct sym *sym)
 		    sym_get(sym);
 		    parse(sym, S_equal);
 		    strset(&spawnd_data.child_config, sym->buf);
+		    spawnd_data.child_config_spawn = 1;
 		    sym_get(sym);
 		    break;
 		case S_instances:
